@@ -2,6 +2,12 @@
   "name": "devhelper-bot",
   "version": "1.0.0",
   "description": "Autonomous Discord developer watchdog, AI bug-triage assistant, and GitHub-synced support bot.",
+  "author": "AGENT-M00N (Discord: agent_moon)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AGENT-M00N/devhelper-bot.git"
+  },
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
