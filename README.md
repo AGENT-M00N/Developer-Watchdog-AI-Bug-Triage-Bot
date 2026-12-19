@@ -66,4 +66,5 @@ Uses Node 24's built-in `node:sqlite` (with FTS5 full-text search) and `node:cry
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GNU AGPLv3 (`AGPL-3.0-or-later`) — see [LICENSE](LICENSE).  
+Built by **AGENT-M00N** (Discord: `agent_moon`).
