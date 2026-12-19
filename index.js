@@ -2,6 +2,7 @@
 
 /**
  * DevHelper — Autonomous Developer Watchdog, Code-Verified Triage, Commit Diff & Custom AI Bot
+ * Built by AGENT-M00N (Discord: agent_moon) | https://github.com/AGENT-M00N/devhelper-bot
  * Runtime: Node.js v24+ (uses built-in node:sqlite + node:crypto — ZERO extra npm packages!)
  *
  * Slash Commands:
@@ -12793,6 +12794,7 @@ client.once(Events.ClientReady, async (c) => {
     ...runtime.codingEndpoints.map((p) => p.name),
     ...(runtime.ai ? ['gemini'] : []),
   ];
+  log(`Powered by DevHelper — Built by AGENT-M00N (Discord: agent_moon) | https://github.com/AGENT-M00N/devhelper-bot`);
   log(
     `Logged in as ${c.user.tag} (v${BOT_VERSION}) in ${c.guilds.cache.size} server(s) | AI providers: ${
       activeProviders.join(', ') || 'NONE'
@@ -13826,7 +13828,7 @@ function buildHelpCategoryMenu(selected = 'overview', ownerId = '') {
 }
 
 function buildHelpCategoryEmbed(category) {
-  const footer = `DevHelper v${BOT_VERSION} • Use /help command:<name> for full options & examples`;
+  const footer = `DevHelper v${BOT_VERSION} • Built by AGENT-M00N (Discord: agent_moon) • /help command:<name>`;
 
   if (category === 'triage') {
     return new EmbedBuilder()
@@ -13979,7 +13981,7 @@ function buildHelpSingleCommandEmbed(cmdName) {
       },
       { name: 'Example', value: `\`${info.example}\`` }
     )
-    .setFooter({ text: `DevHelper v${BOT_VERSION} • Pick another category below or run /help` })
+    .setFooter({ text: `DevHelper v${BOT_VERSION} • Built by AGENT-M00N (Discord: agent_moon)` })
     .setTimestamp();
 
   return embed;
@@ -16080,7 +16082,8 @@ async function handlePingCommand(interaction) {
       `Active AIs: \`${providers.join(', ') || 'none'}\`\n` +
       `Active jobs: **${activeJobs.size}/${MAX_CONCURRENT_JOBS}** | Quota headroom: **~${dash.overallHeadroomPct}%**${dash.bgPaused ? ' *(bg paused)*' : ''}\n` +
       `SQLite Memory: **${openCount}** open threads (**${legacyCount}** legacy-protected) • **${openGhIssues}** open GitHub issues • **${commitCount}** commits\n` +
-      `Playbook (\`skills.md\`): **${runtime.skillsEnabled ? 'ON' : 'OFF'}** (${getSkillsSummaryStats().chars} chars • ${getSkillsSummaryStats().sections.length} sections)`,
+      `Playbook (\`skills.md\`): **${runtime.skillsEnabled ? 'ON' : 'OFF'}** (${getSkillsSummaryStats().chars} chars • ${getSkillsSummaryStats().sections.length} sections)\n` +
+      `-# Built by **AGENT-M00N** (Discord: \`agent_moon\`) • <https://github.com/AGENT-M00N/devhelper-bot>`,
   });
 }
 
