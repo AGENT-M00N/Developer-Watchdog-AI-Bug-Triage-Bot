@@ -1,0 +1,16 @@
+{
+  "name": "devhelper-bot",
+  "version": "1.0.0",
+  "description": "Autonomous Discord developer watchdog, AI bug-triage assistant, and GitHub-synced support bot.",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@google/genai": "^1.52.0",
+    "discord.js": "^14.16.3"
+  }
+}
