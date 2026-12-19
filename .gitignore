@@ -1,0 +1,22 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+.bot-secret.salt
+
+# SQLite database & WAL files
+bot-memory.db
+bot-memory.db-shm
+bot-memory.db-wal
+*.db
+*.sqlite
+
+# Local repo cache & dependencies
+node_modules/
+repo-cache/
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
