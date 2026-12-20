@@ -1,0 +1,65 @@
+name: CI, Auto-Release & SEO Sitemap
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Syntax check index.js
+        run: node --check index.js
+
+      - name: Extract BOT_VERSION from index.js
+        id: ver
+        run: |
+          VERSION=$(node -e "const fs=require('fs'); const m=fs.readFileSync('index.js','utf8').match(/const BOT_VERSION\s*=\s*'([^']+)'/); if(!m) process.exit(1); console.log(m[1]);")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Detected BOT_VERSION: $VERSION"
+
+      - name: Update sitemap.xml lastmod date
+        if: github.event_name != 'pull_request'
+        run: |
+          if [ -f sitemap.xml ]; then
+            TODAY=$(date -u +%Y-%m-%d)
+            sed -i -E "s|<lastmod>[0-9]{4}-[0-9]{2}-[0-9]{2}</lastmod>|<lastmod>${TODAY}</lastmod>|g" sitemap.xml
+            if ! git diff --quiet sitemap.xml; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add sitemap.xml
+              git commit -m "chore(seo): update sitemap.xml lastmod to ${TODAY} [skip ci]"
+              git push
+            fi
+          fi
+
+      - name: Auto-publish GitHub Release if new version
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — skipping."
+          else
+            echo "Creating new GitHub Release $TAG..."
+            gh release create "$TAG"               --target main               --title "DevHelper v${VER}"               --generate-notes
+          fi
