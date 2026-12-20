@@ -125,7 +125,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.22.4';
+const BOT_VERSION = '12.23.0';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -360,6 +360,8 @@ const runtime = {
   quickFixEnabled: true, // auto-post & pin simple user-fixable workarounds in bug threads
   quickFixAutoPin: true, // automatically pin quick-fix cards at the top of threads for easy access
   nlCommandsEnabled: true, // allow devs/mods to trigger bot actions in natural/native language with confirmation buttons
+  secretScannerEnabled: true, // auto-delete leaked API keys, tokens & private keys posted in Discord channels
+  permalinkPreviewEnabled: true, // auto-preview GitHub #L14-L32 code links with syntax highlighting
   botOwnerIds: [], // Discord user IDs allowed to run /selfedit (from BOT_OWNER_ID env or /selfedit setup)
   botOwnerFromEnv: false, // true when BOT_OWNER_ID env var locks owner immutably
   botGithubRepo: '', // owner/repo for this bot's own GitHub source (Wispbyte push-deploy)
@@ -1213,6 +1215,8 @@ function reloadRuntimeConfig() {
   runtime.quickFixEnabled = dbGetConfig('quick_fix_enabled', 'true') !== 'false';
   runtime.quickFixAutoPin = dbGetConfig('quick_fix_auto_pin', 'true') !== 'false';
   runtime.nlCommandsEnabled = dbGetConfig('nl_commands_enabled', 'true') !== 'false';
+  runtime.secretScannerEnabled = dbGetConfig('secret_scanner_enabled', 'true') !== 'false';
+  runtime.permalinkPreviewEnabled = dbGetConfig('permalink_preview_enabled', 'true') !== 'false';
 
   const envOwnerIds = envClean(process.env.BOT_OWNER_ID)
     .split(',')
@@ -4996,7 +5000,7 @@ const NL_COMMAND_SYSTEM_PROMPT = [
   '12. "add_memory" — Save a permanent staff knowledge note (`/memory add`). Put the clean note in `nl_text`.',
   '13. "post_faq" — Post a saved FAQ entry into this channel. Put exact FAQ ID from SAVED FAQS in `nl_id`.',
   '14. "cancel_jobs" — Stop/cancel an in-progress bot command/summary. Set `nl_all` to "true" if they asked to stop all jobs, else "false".',
-  '15. "toggle_setting" (Admin only) — Change ONE safe automation toggle. `nl_setting_key` MUST be one of: auto_tag, auto_summary, assist_mode, patrol, commit_review, community_tags, github_dup, auto_merge, chat_bug_offer, auto_faq, quick_fix, quick_fix_pin, sticky_poll, stale_nudge, auto_refresh_summary, skills, nl_commands. `nl_setting_value` MUST be "true"/"false" (or for assist_mode: "auto"|"manual"|"off").',
+  '15. "toggle_setting" (Admin only) — Change ONE safe automation toggle. `nl_setting_key` MUST be one of: auto_tag, auto_summary, assist_mode, patrol, commit_review, community_tags, github_dup, auto_merge, chat_bug_offer, auto_faq, quick_fix, quick_fix_pin, sticky_poll, stale_nudge, auto_refresh_summary, skills, nl_commands, secret_scanner, permalink_preview. `nl_setting_value` MUST be "true"/"false" (or for assist_mode: "auto"|"manual"|"off").',
   '16. "snooze_thread" — Temporarily silence/pause/mute/snooze the bot in this thread or channel while devs diagnose (triggers on "shut up", "be quiet", "snooze", "pause here", "stop messaging", "chup", "mute yourself", "wake up", "unsnooze", "resume", etc. in ANY language). Set `nl_mode` to "on" (snooze) or "off" (wake up/unsnooze). Put requested duration in MINUTES as a plain integer string in `nl_id` (default "60" if no duration mentioned; e.g. "30" for 30m, "120" for 2h, "1440" for 24h).',
   '',
   'OUTPUT RULES:',
@@ -12416,6 +12420,23 @@ const commandData = [
     )
     .addSubcommand((sub) =>
       sub
+        .setName('dev-tools')
+        .setDescription('Configure Secret Leak Auto-Scanner & GitHub Permalink Code Previews (Admin)')
+        .addBooleanOption((o) =>
+          o
+            .setName('secret_scanner')
+            .setDescription('Auto-delete leaked API keys, tokens & private keys posted in channels (default: True)')
+            .setRequired(false)
+        )
+        .addBooleanOption((o) =>
+          o
+            .setName('permalink_preview')
+            .setDescription('Auto-preview GitHub #L14-L32 code links with syntax highlighting (default: True)')
+            .setRequired(false)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
         .setName('doctor')
         .setDescription('Run a live health & permission check across forums, channels, AI & GitHub (Staff)')
     )
@@ -12753,6 +12774,39 @@ const commandData = [
     )
     .toJSON(),
 
+  new SlashCommandBuilder()
+    .setName('changelog')
+    .setDescription('Draft & publish a grouped Release Changelog from commits since the latest release (Staff)')
+    .addStringOption((o) =>
+      o
+        .setName('repo')
+        .setDescription('Tracked GitHub repo (defaults to primary repo; supports autocomplete)')
+        .setAutocomplete(true)
+        .setRequired(false)
+    )
+    .addIntegerOption((o) =>
+      o
+        .setName('since_days')
+        .setDescription('Optional: include commits from the last N days instead of since latest release (1–90)')
+        .setMinValue(1)
+        .setMaxValue(90)
+        .setRequired(false)
+    )
+    .addChannelOption((o) =>
+      o
+        .setName('target_channel')
+        .setDescription('Channel to publish the announcement to (defaults to current channel)')
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+        .setRequired(false)
+    )
+    .addBooleanOption((o) =>
+      o
+        .setName('use_ai')
+        .setDescription('Polish commit bullets with AI? (default: True; False = instant zero-AI grouping)')
+        .setRequired(false)
+    )
+    .toJSON(),
+
   new ContextMenuCommandBuilder()
     .setName('Pin as Quick Fix')
     .setType(ApplicationCommandType.Message)
@@ -13049,6 +13103,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await handleSnoozeWakeButton(interaction);
         } else if (cid.startsWith('selfedit_btn:')) {
           await handleSelfEditButton(interaction);
+        } else if (cid.startsWith('gh_preview_dismiss:')) {
+          await handleGithubPreviewDismissButton(interaction);
+        } else if (cid.startsWith('changelog_btn:')) {
+          await handleChangelogButton(interaction);
         } else {
           await interaction.reply({ content: '⚠️ This button is from an older message or is no longer active.', flags: MessageFlags.Ephemeral }).catch(() => {});
         }
@@ -13091,6 +13149,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await handleChatReportModalSubmit(interaction);
         } else if (cid.startsWith('selfedit_modal:')) {
           await handleSelfEditModalSubmit(interaction);
+        } else if (cid.startsWith('changelog_modal:')) {
+          await handleChangelogModalSubmit(interaction);
         } else {
           await interaction.reply({ content: '⚠️ That form expired or is no longer recognized.', flags: MessageFlags.Ephemeral }).catch(() => {});
         }
@@ -13200,6 +13260,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await handleConfigCommand(interaction);
       } else if (interaction.commandName === 'selfedit') {
         await handleSelfEditCommand(interaction);
+      } else if (interaction.commandName === 'changelog') {
+        await handleChangelogCommand(interaction);
       }
       note('ok');
     } catch (e) {
@@ -13224,6 +13286,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
 client.on(Events.MessageCreate, async (message) => {
   try {
     if (!message || !client.user || message.author.bot || message.system || !message.guild) return;
+
+    // 0. Secret & Token Leak Auto-Scanner (runs BEFORE SQLite indexing or any AI call!)
+    const leakedSecretHandled = await scanAndProtectLeakedSecrets(message).catch((e) => {
+      console.warn(new Date().toISOString(), `[SECRET SCANNER WARN] ${e.message}`);
+      return false;
+    });
+    if (leakedSecretHandled) return;
 
     // 1. Passive Real-Time Awareness inside forum threads (tracks staff moves + refreshes thread memory)
     if (message.channel.isThread()) {
@@ -13384,6 +13453,13 @@ client.on(Events.MessageCreate, async (message) => {
           console.warn(new Date().toISOString(), `[GENERAL CHAT AI WARN] ${e.message}`)
         );
       }
+    }
+
+    // 1.5. GitHub Permalink Code Previews (#L14-L32)
+    if (runtime.permalinkPreviewEnabled && String(message.content || '').includes('github.com/')) {
+      handleGithubPermalinkPreview(message).catch((e) =>
+        console.warn(new Date().toISOString(), `[PERMALINK PREVIEW WARN] ${e.message}`)
+      );
     }
 
     // 2. Active @Mention Q&A Handler (strictly Manage Messages / Admin)
@@ -13766,6 +13842,19 @@ const HELP_COMMANDS = {
     ],
     example: '/config settings auto_tag:True auto_summary:True deepwiki:True assist_max_turns:3',
   },
+  changelog: {
+    category: 'tracking',
+    perm: 'Staff (Manage Messages)',
+    usage: '/changelog [repo] [since_days] [target_channel] [use_ai]',
+    summary: 'Drafts a clean, categorized release changelog (Breaking Changes, Features, Bug Fixes, Improvements) from commits since the latest GitHub release, with Edit & Publish buttons.',
+    options: [
+      '`repo` *(optional)* — Tracked GitHub repo (defaults to primary repo; supports autocomplete).',
+      '`since_days` *(optional)* — Pull commits from the last N days instead of since the latest release tag.',
+      '`target_channel` *(optional)* — Channel to publish to (defaults to current channel).',
+      '`use_ai` *(optional, default True)* — Polish commit titles with AI (False = instant zero-AI grouping).',
+    ],
+    example: '/changelog target_channel:#announcements',
+  },
   selfedit: {
     category: 'admin',
     perm: 'Bot Owner Only (BOT_OWNER_ID + Admin)',
@@ -13862,6 +13951,7 @@ function buildHelpCategoryEmbed(category) {
           '• **`/issues [query]`** *(Staff)* — Lists or searches all open GitHub issues tracked across configured repos.',
           '• **`/topbugs [app] [limit] [public]`** *(Staff)* — Zero-AI ranking of open bugs by `Me too` votes, priority tags & age.',
           '• **`/digest [days] [public]`** *(Staff)* — Zero-AI digest: opened vs closed, open bugs by app (your project), oldest quiet bugs, and active contributors.',
+          '• **`/changelog [repo] [since_days] [target_channel] [use_ai]`** *(Staff)* — Drafts a grouped release changelog from commits since the latest release tag with Edit & Publish buttons.',
           '• **`/syncrepos`** *(Staff)* — Manually syncs local GitHub files, commits, releases, CI runs, open GitHub issues, and forum memory.',
         ].join('\n\n')
       )
@@ -14114,6 +14204,8 @@ function buildStatusEmbed(guild, tab = 'all') {
     ['GitHub / Discord Duplicate Auto-Tag', runtime.githubDupAutoTagEnabled],
     ['Auto-Merge High-Confidence Duplicates', runtime.autoMergeDuplicatesEnabled],
     ['Natural-Language AI Commands (@Bot)', runtime.nlCommandsEnabled],
+    ['Secret & Token Leak Auto-Scanner', runtime.secretScannerEnabled],
+    ['GitHub Permalink Code Previews', runtime.permalinkPreviewEnabled],
     ['Auto-FAQ Responder (#general AI)', runtime.autoFaqEnabled],
     ['1-Tap Chat Bug Report Offer (#general AI)', runtime.chatBugOfferEnabled],
     ['Auto Quick-Fix Suggestions (AI)', runtime.quickFixEnabled],
@@ -14144,6 +14236,8 @@ function buildStatusEmbed(guild, tab = 'all') {
 
     const chatLines = [
       `• **Natural-Language AI Commands (@Bot):** ${formatOnOff(runtime.nlCommandsEnabled, 'multilingual + confirm')}`,
+      `• **Secret & Token Leak Auto-Scanner:** ${formatOnOff(runtime.secretScannerEnabled, 'auto-delete + DM rotate alert')}`,
+      `• **GitHub Permalink Code Previews:** ${formatOnOff(runtime.permalinkPreviewEnabled, '#L14-L32 syntax snippets')}`,
       `• **Auto-FAQ Responder (#general AI):** ${formatOnOff(runtime.autoFaqEnabled, `${activeFaqs.length}/${allFaqs.length} active • ${runtime.faqChannelCooldownSec}s ch / ${Math.round(runtime.faqDefaultCooldownSec / 60)}m faq cd`)}`,
       `• **1-Tap Chat Bug Report Offer (#general AI):** ${formatOnOff(runtime.chatBugOfferEnabled, '6s burst guard')}`,
       `• **Auto Quick-Fix Suggestions (AI):** ${formatOnOff(runtime.quickFixEnabled, `${activeQfs.length}/${allQfs.length} library fixes`)}`,
@@ -14347,6 +14441,7 @@ function buildBotFeatureGuideContext(guildId) {
     `GitHub/Discord Duplicate Auto-Tag: ${runtime.githubDupAutoTagEnabled ? 'ON' : 'OFF'} | Auto-Merge High-Confidence Duplicates: ${runtime.autoMergeDuplicatesEnabled ? 'ON' : 'OFF'}`,
     `OP Fixed / Community Reopen: ${runtime.communityTagSyncEnabled ? 'ON' : 'OFF'} (reopen at ${runtime.reopenThreshold} users)`,
     `Natural-Language AI Commands (@Bot): ${runtime.nlCommandsEnabled ? 'ON' : 'OFF'}`,
+    `Secret & Token Leak Auto-Scanner: ${runtime.secretScannerEnabled ? 'ON' : 'OFF'} | GitHub Permalink Code Previews (#L): ${runtime.permalinkPreviewEnabled ? 'ON' : 'OFF'}`,
     `Auto-FAQ (#general AI): ${runtime.autoFaqEnabled ? 'ON' : 'OFF'} | 1-Tap Chat Bug Offer (#general AI): ${runtime.chatBugOfferEnabled ? 'ON' : 'OFF'}`,
     `Quick-Fix Suggestions: ${runtime.quickFixEnabled ? 'ON' : 'OFF'} (auto-pin: ${runtime.quickFixAutoPin ? 'ON' : 'OFF'})`,
     `Sticky Poll Bar: ${runtime.stickyPollEnabled ? 'ON' : 'OFF'} (dev alert @ ${runtime.devVoteThreshold}+ votes; Notify-Only supported on DUPLICATE threads)`,
@@ -15046,6 +15141,7 @@ function applySelfEditHunks(origSource, edits) {
       'dbGetSecret', 'dbSetSecret', 'resolveKey', 'keysResolved', 'codingEndpoints',
       'SALT_PATH', 'loadLocalEnv', '.env', '.bot-secret.salt', 'bot-memory.db',
       'SELF_EDIT_PROTECTED_KEYS', 'SELF_EDIT_DANGEROUS_PATTERNS',
+      'SECRET_LEAK_PATTERNS', 'detectLeakedSecretsInText', 'scanAndProtectLeakedSecrets', 'secretScannerEnabled',
     ];
     if (SELF_EDIT_PROTECTED_KEYS.some((k) => oldCode.includes(k) || newCode.includes(k))) {
       return {
@@ -16048,6 +16144,689 @@ async function handleStatusRefreshButton(interaction) {
     return interaction.reply({ embeds: [embed], components: buildStatusControls(tab, interaction.user.id), flags: MessageFlags.Ephemeral });
   }
   return interaction.update({ embeds: [embed], components });
+}
+
+// ---------------------------------------------------------------------------
+// v12.23.0 Dev Security & Workflow Engines:
+// 1) Secret & Token Leak Auto-Scanner
+// 2) GitHub Permalink Code Previews (#L14-L32)
+// 3) One-Command Release Changelog Drafter (/changelog)
+// ---------------------------------------------------------------------------
+const permalinkPreviewChannelCd = new Map(); // channelId -> lastPreviewMs
+const pendingChangelogs = new Map(); // draftId -> { guildId, requesterId, repo, targetChannelId, title, body, commitCount, sinceLabel, createdAtMs }
+
+const SECRET_LEAK_PATTERNS = [
+  { label: 'GitHub Fine-Grained PAT', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g },
+  { label: 'GitHub Personal Access Token', re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
+  { label: 'Discord Token', re: /\b[MN][A-Za-z\d_-]{23,28}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,}\b/g },
+  { label: 'Google / Gemini API Key', re: /\b(?:AIza[0-9A-Za-z_-]{28,}|AQ\.[A-Za-z0-9_-]{30,})\b/g },
+  { label: 'Groq API Key', re: /\bgsk_[A-Za-z0-9]{24,}\b/g },
+  { label: 'NVIDIA NIM API Key', re: /\bnvapi-[A-Za-z0-9_-]{24,}\b/g },
+  { label: 'OpenRouter API Key', re: /\bsk-or-v1-[A-Za-z0-9]{24,}\b/g },
+  { label: 'OpenAI API Key', re: /\bsk-(?:proj|svcacct)-[A-Za-z0-9_-]{24,}\b/g },
+  { label: 'Anthropic API Key', re: /\bsk-ant-[A-Za-z0-9_-]{24,}\b/g },
+  { label: 'AWS Access Key ID', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+  { label: 'Private Key Block', re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/g },
+];
+
+function isPlaceholderSecretToken(tok) {
+  const s = String(tok || '');
+  if (!s || s.length < 16) return true;
+  if (/REDACTED|EXAMPLE|PLACEHOLDER|YOUR_|DUMMY|FAKE|TEST_KEY|SAMPLE/i.test(s)) return true;
+  if (/(.)\1{9,}/.test(s)) return true; // e.g. aaaaaaaaaa / 0000000000 / xxxxxxxxxx
+  return false;
+}
+
+function detectLeakedSecretsInText(rawText) {
+  const text = String(rawText || '');
+  if (!text || text.length < 18) return [];
+  const foundLabels = new Set();
+
+  // 1. Check live configured secrets in memory (exact match, >= 16 chars)
+  const liveSecrets = [
+    { label: 'Live Discord Bot Token', val: DISCORD_TOKEN },
+    { label: 'Live Bot Encryption Passphrase', val: BOT_SECRET_KEY },
+    { label: 'Live Status Endpoint Secret', val: STATUS_SECRET },
+    { label: 'Live DeepWiki API Key', val: DEEPWIKI_API_KEY },
+    { label: 'Live GitHub Token', val: runtime.githubToken },
+    { label: 'Live Bot GitHub PAT', val: runtime.botGithubToken },
+    { label: 'Live Gemini API Key', val: envClean(process.env.GEMINI_API_KEY) },
+    ...(Array.isArray(runtime.codingEndpoints)
+      ? runtime.codingEndpoints.map((e) => ({ label: `Live ${e?.name || 'AI'} API Key`, val: e?.key }))
+      : []),
+  ].filter((x) => typeof x.val === 'string' && x.val.length >= 16);
+
+  for (const item of liveSecrets) {
+    if (text.includes(item.val)) {
+      foundLabels.add(item.label);
+    }
+  }
+
+  // 2. Check standard credential / token patterns
+  for (const rule of SECRET_LEAK_PATTERNS) {
+    rule.re.lastIndex = 0;
+    let m;
+    while ((m = rule.re.exec(text)) !== null) {
+      const candidate = m[0];
+      if (rule.label === 'Private Key Block' || !isPlaceholderSecretToken(candidate)) {
+        foundLabels.add(rule.label);
+        break;
+      }
+    }
+  }
+
+  return [...foundLabels];
+}
+
+async function scanAndProtectLeakedSecrets(message) {
+  if (!runtime.secretScannerEnabled || !message || !message.guild || !message.channel) return false;
+  const content = String(message.content || '');
+  if (!content || content.length < 18) return false;
+
+  const detected = detectLeakedSecretsInText(content);
+  if (detected.length === 0) return false;
+
+  const typesStr = detected.map((t) => `\`${t}\``).join(', ');
+  let deleted = false;
+  try {
+    if (message.deletable) {
+      await message.delete();
+      deleted = true;
+    }
+  } catch (e) {
+    console.warn(new Date().toISOString(), `[SECRET SCANNER WARN] Could not delete leaked message in #${message.channel.name}: ${e.message}`);
+  }
+
+  // Warn in channel without ever echoing the secret
+  const warnMsg = await message.channel
+    .send({
+      content:
+        `🛡️ **Security Alert — Potential Secret Detected!**\n` +
+        `<@${message.author.id}>, your message appeared to contain ${typesStr} and was **${deleted ? 'deleted immediately' : 'flagged (grant me `Manage Messages` to auto-delete)'}**.\n` +
+        `Please **revoke and rotate** that credential right away — anyone watching the channel or Discord logs may have already seen it.`,
+      allowedMentions: { users: [message.author.id] },
+    })
+    .catch(() => null);
+
+  // Auto-clean the channel warning after 45s so chat stays tidy (DM + staff log remain permanent)
+  if (warnMsg && deleted) {
+    const cleanupTimer = setTimeout(() => {
+      warnMsg.delete().catch(() => {});
+    }, 45 * 1000);
+    cleanupTimer.unref();
+  }
+
+  // DM the author with immediate rotation reminder
+  await message.author
+    .send(
+      `🛡️ **Secret Leak Warning in ${message.guild.name}**\n` +
+        `I detected a potential ${typesStr} in <#${message.channel.id}> and ${deleted ? 'deleted your message immediately' : 'flagged it for staff'}.\n` +
+        `**Action needed:** Revoke/regenerate that key or token right away to keep your account and project safe.`
+    )
+    .catch(() => {});
+
+  // Log redacted incident to staff log channel & SQLite audit trail
+  await sendToStaffLogChannel(
+    message.guild,
+    `🛡️ **Secret Leak Auto-Scanner:** ${deleted ? 'Deleted' : 'Flagged'} a message by <@${message.author.id}> (\`${message.author.tag}\`) in <#${message.channel.id}> containing ${typesStr}.`
+  );
+  addAuditLog(
+    message.guildId,
+    'security',
+    'bot (secret-scanner)',
+    `<#${message.channel.id}>`,
+    `User: ${message.author.tag}`,
+    deleted ? 'Message deleted' : 'Flagged (missing Manage Messages)',
+    `Detected ${detected.join(', ')}`
+  );
+  log(`[SECRET SCANNER] ${deleted ? 'Deleted' : 'Flagged'} leaked ${detected.join(', ')} from ${message.author.tag} in #${message.channel.name}`);
+  return true;
+}
+
+const CODE_LANG_BY_EXT = {
+  js: 'js', mjs: 'js', cjs: 'js', jsx: 'jsx',
+  ts: 'ts', tsx: 'tsx', py: 'py', kt: 'kotlin', kts: 'kotlin',
+  java: 'java', xml: 'xml', json: 'json', html: 'html', htm: 'html',
+  css: 'css', scss: 'scss', md: 'md', yml: 'yaml', yaml: 'yaml',
+  sh: 'bash', bash: 'bash', ps1: 'powershell', sql: 'sql',
+  go: 'go', rs: 'rust', cpp: 'cpp', c: 'c', h: 'c', hpp: 'cpp',
+  cs: 'csharp', swift: 'swift', dart: 'dart', rb: 'ruby', php: 'php',
+  gradle: 'gradle', toml: 'toml', ini: 'ini', diff: 'diff',
+};
+
+const GITHUB_PERMALINK_RE = /https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/blob\/([^/\s#?]+)\/([^\s#?>)]+)#L(\d+)(?:-L(\d+))?/gi;
+
+async function fetchCodeLinesForPermalink(owner, repoName, ref, rawFilePath) {
+  const fullRepo = `${owner}/${repoName}`;
+  const cleanRelPath = decodeURIComponent(String(rawFilePath || '').replace(/^\/+/, ''));
+  if (!cleanRelPath || cleanRelPath.includes('..')) return null;
+
+  // 1. Try local disk repo-cache first (0 GitHub API calls when ref matches synced default branch!)
+  try {
+    const manifest = await readManifest(fullRepo);
+    if (manifest && manifest.branch && manifest.branch === ref && manifest.files && manifest.files[cleanRelPath]) {
+      const filesDir = path.join(repoSafeDir(fullRepo), 'files');
+      const localPath = safeFilePath(filesDir, cleanRelPath);
+      const raw = await fsp.readFile(localPath, 'utf8');
+      return { content: raw, source: 'local-cache' };
+    }
+  } catch (_) {}
+
+  // 2. Fallback to GitHub raw fetch (supports specific commit SHAs, other branches, and untracked/private repos with GITHUB_TOKEN)
+  try {
+    const encodedPath = cleanRelPath.split('/').map(encodeURIComponent).join('/');
+    const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/${encodeURIComponent(ref)}/${encodedPath}`;
+    const res = await fetch(rawUrl, {
+      headers: githubHeaders(),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const lenHdr = Number(res.headers.get('content-length') || 0);
+    if (lenHdr > 512 * 1024) return null;
+    const raw = await res.text();
+    if (raw.length > 512 * 1024) return null;
+    return { content: raw, source: 'github-raw' };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function handleGithubPermalinkPreview(message) {
+  if (!runtime.permalinkPreviewEnabled || !message || !message.guild || !message.channel) return false;
+  if (isChannelInExcludedForum(message.channel) || isChannelSnoozed(message.channel.id)) return false;
+
+  const text = String(message.content || '');
+  if (!text.includes('github.com/') || !text.includes('#L')) return false;
+
+  GITHUB_PERMALINK_RE.lastIndex = 0;
+  const matches = [];
+  const seen = new Set();
+  let m;
+  while ((m = GITHUB_PERMALINK_RE.exec(text)) !== null) {
+    const key = `${m[1]}/${m[2]}@${m[3]}:${m[4]}#L${m[5]}-${m[6] || m[5]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    matches.push({
+      url: m[0],
+      owner: m[1],
+      repoName: m[2],
+      ref: m[3],
+      filePath: m[4],
+      startLine: Math.max(1, Number(m[5]) || 1),
+      endLine: m[6] ? Math.max(1, Number(m[6]) || 1) : null,
+    });
+    if (matches.length >= 2) break;
+  }
+  if (matches.length === 0) return false;
+
+  // Per-channel 8s cooldown to prevent spam when people paste bursts of links
+  const now = Date.now();
+  if (now - (permalinkPreviewChannelCd.get(message.channel.id) || 0) < 8000) return false;
+
+  const embeds = [];
+  for (const item of matches) {
+    const fetched = await fetchCodeLinesForPermalink(item.owner, item.repoName, item.ref, item.filePath);
+    if (!fetched || !fetched.content) continue;
+
+    const allLines = fetched.content.split(/\r?\n/);
+    if (item.startLine > allLines.length) continue;
+
+    const isSingleLine = !item.endLine || item.endLine <= item.startLine;
+    const displayStart = isSingleLine ? Math.max(1, item.startLine - 2) : item.startLine;
+    const rawEnd = isSingleLine ? Math.min(allLines.length, item.startLine + 2) : Math.min(allLines.length, item.endLine);
+    const clampedEnd = Math.min(rawEnd, displayStart + 24); // Max 25 lines per preview
+    const wasClamped = rawEnd > clampedEnd;
+
+    const width = String(clampedEnd).length;
+    const formatted = [];
+    for (let ln = displayStart; ln <= clampedEnd; ln++) {
+      const marker = isSingleLine && ln === item.startLine ? '>' : ' ';
+      formatted.push(`${marker}${String(ln).padStart(width, ' ')} | ${allLines[ln - 1]}`);
+    }
+
+    const safeSnippet = truncate(
+      redactSecrets(formatted.join('\n')).replace(/```/g, '`\u200b``'),
+      1750
+    );
+    const ext = extOf(item.filePath);
+    const lang = CODE_LANG_BY_EXT[ext] || '';
+    const refShort = item.ref.length === 40 && /^[0-9a-f]+$/i.test(item.ref) ? item.ref.slice(0, 7) : item.ref;
+    const rangeLabel = isSingleLine ? `L${item.startLine}` : `L${item.startLine}–L${clampedEnd}${wasClamped ? '+' : ''}`;
+    const cleanPath = decodeURIComponent(item.filePath);
+
+    embeds.push(
+      new EmbedBuilder()
+        .setColor(0x2b3137)
+        .setTitle(truncate(`📄 ${item.owner}/${item.repoName} — ${cleanPath} (${rangeLabel})`, 250))
+        .setURL(item.url)
+        .setDescription(`\`\`\`${lang}\n${safeSnippet}\n\`\`\``)
+        .setFooter({
+          text: `ref: ${refShort}${wasClamped ? ' • truncated to 25 lines' : ''} • ${fetched.source === 'local-cache' ? 'local cache' : 'GitHub raw'}`,
+        })
+    );
+  }
+
+  if (embeds.length === 0) return false;
+  permalinkPreviewChannelCd.set(message.channel.id, now);
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`gh_preview_dismiss:${message.author.id}`)
+      .setLabel('Dismiss')
+      .setStyle(ButtonStyle.Secondary)
+      .setEmoji('🗑️')
+  );
+
+  await message
+    .reply({
+      embeds,
+      components: [row],
+      flags: MessageFlags.SuppressNotifications,
+      allowedMentions: { repliedUser: false, parse: [] },
+    })
+    .catch(() => {});
+  return true;
+}
+
+async function handleGithubPreviewDismissButton(interaction) {
+  const parts = String(interaction.customId || '').split(':');
+  const origAuthorId = parts[1];
+  const isStaff = isStaffMember(interaction.memberPermissions);
+  if (interaction.user.id !== origAuthorId && !isStaff) {
+    return interaction.reply({
+      content: '🔒 Only the person who posted the link or staff can dismiss this code preview.',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+  await interaction.deferUpdate().catch(() => {});
+  await interaction.message.delete().catch(async () => {
+    await interaction.editReply({ content: '*(Code preview dismissed)*', embeds: [], components: [] }).catch(() => {});
+  });
+}
+
+function pruneExpiredChangelogs() {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, entry] of pendingChangelogs.entries()) {
+    if ((entry.createdAtMs || 0) < cutoff) pendingChangelogs.delete(id);
+  }
+}
+
+function buildZeroAiChangelogBody(guildId, commits) {
+  const breaking = [];
+  const features = [];
+  const fixes = [];
+  const other = [];
+
+  for (const c of commits) {
+    const firstLine = String(c.message || '').split(/\r?\n/)[0].trim();
+    if (!firstLine) continue;
+    if (/^Merge (?:branch|pull request|remote-tracking branch)/i.test(firstLine)) continue;
+
+    const link = findTeamMemberByGithub(guildId, c.author_login, c.author_name);
+    const authorTag = link ? `**${link.discord_name}**` : `\`@${c.author_login || c.author_name || 'dev'}\``;
+    const shaLink = c.url ? `[\`${c.sha.slice(0, 7)}\`](${c.url})` : `\`${c.sha.slice(0, 7)}\``;
+    const cleanMsg = firstLine.replace(/^(?:feat|fix|chore|refactor|perf|docs|style|test|build|ci)(?:\([^)]+\))?!?:\s*/i, '').trim() || firstLine;
+    const line = `• ${truncate(cleanMsg, 140)} (${shaLink} by ${authorTag})`;
+
+    if (/breaking\s*change/i.test(c.message || '') || /^[a-z]+(?:\([^)]+\))?!:/i.test(firstLine)) {
+      breaking.push(line);
+    } else if (/^feat(?:\([^)]+\))?:/i.test(firstLine) || /\b(?:add|added|implement|implemented|introduce|support|new feature)\b/i.test(firstLine)) {
+      features.push(line);
+    } else if (/^fix(?:\([^)]+\))?:/i.test(firstLine) || /\b(?:fix|fixed|fixes|bug|crash|resolve|resolved|patch|hotfix|prevent)\b/i.test(firstLine)) {
+      fixes.push(line);
+    } else {
+      other.push(line);
+    }
+  }
+
+  const sections = [];
+  if (breaking.length) sections.push(`### ⚠️ Breaking Changes\n${breaking.slice(0, 10).join('\n')}`);
+  if (features.length) sections.push(`### ✨ New Features\n${features.slice(0, 15).join('\n')}`);
+  if (fixes.length) sections.push(`### 🐛 Bug Fixes\n${fixes.slice(0, 15).join('\n')}`);
+  if (other.length) sections.push(`### 🔧 Improvements & Maintenance\n${other.slice(0, 12).join('\n')}`);
+
+  return truncate(sections.join('\n\n') || '• General updates and maintenance.', 3600);
+}
+
+function buildChangelogPreviewEmbed(draft) {
+  return new EmbedBuilder()
+    .setColor(0x2ecc71)
+    .setTitle(truncate(draft.title, 250))
+    .setDescription(truncate(draft.body, 3900))
+    .setFooter({
+      text: `${draft.repo} • ${draft.commitCount} commit(s) (${draft.sinceLabel}) • Target: #${draft.targetChannelName}`,
+    })
+    .setTimestamp();
+}
+
+function buildChangelogButtons(draftId, targetChannelName) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`changelog_btn:publish:${draftId}`)
+      .setLabel(truncate(`Publish to #${targetChannelName}`, 80))
+      .setStyle(ButtonStyle.Success)
+      .setEmoji('🚀'),
+    new ButtonBuilder()
+      .setCustomId(`changelog_btn:edit:${draftId}`)
+      .setLabel('Edit Draft')
+      .setStyle(ButtonStyle.Primary)
+      .setEmoji('✏️'),
+    new ButtonBuilder()
+      .setCustomId(`changelog_btn:discard:${draftId}`)
+      .setLabel('Discard')
+      .setStyle(ButtonStyle.Secondary)
+      .setEmoji('🗑️')
+  );
+}
+
+async function handleChangelogCommand(interaction) {
+  if (!isStaffMember(interaction.memberPermissions)) {
+    return interaction.reply({
+      content: '🔒 `/changelog` is for staff only (requires Manage Messages or Administrator).',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+  if (!db) {
+    return interaction.reply({ content: '⚠️ SQLite database is unavailable.', flags: MessageFlags.Ephemeral });
+  }
+  if (runtime.githubRepos.length === 0) {
+    return interaction.reply({
+      content: '⚠️ No GitHub repositories configured yet. Add one with `/config repo action:add repo:owner/repo`.',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  pruneExpiredChangelogs();
+
+  const repoInput = (interaction.options.getString('repo') || '').trim();
+  const sinceDays = interaction.options.getInteger('since_days');
+  const targetCh = interaction.options.getChannel('target_channel') || interaction.channel;
+  const useAi = interaction.options.getBoolean('use_ai') !== false;
+
+  // Resolve target repo cleanly
+  let repo = '';
+  if (repoInput) {
+    repo =
+      runtime.githubRepos.find((r) => r.toLowerCase() === repoInput.toLowerCase()) ||
+      runtime.githubRepos.find((r) => isRepoMatchingApp(r, repoInput) && !/releases$/i.test(r)) ||
+      runtime.githubRepos.find((r) => isRepoMatchingApp(r, repoInput)) ||
+      '';
+    if (!repo) {
+      return interaction.editReply(
+        `⚠️ Repo \`${repoInput}\` is not in your tracked \`GITHUB_REPOS\` list (${runtime.githubRepos.map((r) => `\`${r}\``).join(', ')}).`
+      );
+    }
+  } else {
+    const chApp = resolveRepoChoiceForChannel('auto', interaction.channel);
+    repo =
+      (chApp && chApp !== 'auto'
+        ? runtime.githubRepos.find((r) => isRepoMatchingApp(r, chApp) && !/releases$/i.test(r))
+        : null) ||
+      runtime.githubRepos.find((r) => !/releases$/i.test(r)) ||
+      runtime.githubRepos[0];
+  }
+
+  // Refresh latest commits & releases via ETag (0 quota if unchanged)
+  await Promise.all([
+    pollCommitsForRepo(repo, false).catch(() => {}),
+    pollReleasesForRepo(repo).catch(() => {}),
+  ]);
+
+  const latestRel = dbGetLatestReleaseForRepo(repo) || getLatestReleaseForApp(repoToAppKey(repo));
+  let cutoffMs = 0;
+  let sinceLabel = '';
+  if (sinceDays) {
+    cutoffMs = Date.now() - sinceDays * 24 * 60 * 60 * 1000;
+    sinceLabel = `last ${sinceDays} day${sinceDays === 1 ? '' : 's'}`;
+  } else if (latestRel && latestRel.published_at_ms) {
+    cutoffMs = Number(latestRel.published_at_ms);
+    sinceLabel = `since ${latestRel.tag_name}`;
+  } else {
+    cutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    sinceLabel = 'last 14 days';
+  }
+
+  let commits = db
+    .prepare('SELECT * FROM commits WHERE LOWER(repo) = LOWER(?) AND committed_at_ms > ? ORDER BY committed_at_ms DESC LIMIT 60')
+    .all(repo, cutoffMs)
+    .map((r) => ({ ...r, files: safeJsonParse(r.files_json, []) }));
+
+  if (commits.length === 0 && !sinceDays) {
+    // Fallback to latest 15 commits so staff can still draft a changelog right after a release
+    commits = db
+      .prepare('SELECT * FROM commits WHERE LOWER(repo) = LOWER(?) ORDER BY committed_at_ms DESC LIMIT 15')
+      .all(repo)
+      .map((r) => ({ ...r, files: safeJsonParse(r.files_json, []) }));
+    sinceLabel = `latest ${commits.length} commits`;
+  }
+
+  if (commits.length === 0) {
+    return interaction.editReply(
+      `ℹ️ No commits cached for **\`${repo}\`** (${sinceLabel}). Try running \`/syncrepos\` first or increase \`since_days\`.`
+    );
+  }
+
+  let body = buildZeroAiChangelogBody(interaction.guildId, commits);
+  let modeNote = 'zero-AI commit grouping';
+
+  if (useAi && (runtime.ai || runtime.codingEndpoints.length > 0)) {
+    try {
+      const commitLines = commits
+        .filter((c) => !/^Merge (?:branch|pull request)/i.test(String(c.message || '').trim()))
+        .slice(0, 45)
+        .map((c) => {
+          const link = findTeamMemberByGithub(interaction.guildId, c.author_login, c.author_name);
+          const who = link ? link.discord_name : `@${c.author_login || c.author_name || 'dev'}`;
+          const msg = String(c.message || '').split(/\r?\n/)[0].trim();
+          const filesStr = c.files.length ? ` [files: ${c.files.slice(0, 3).join(', ')}]` : '';
+          return `- ${c.sha.slice(0, 7)} (${who}): ${truncate(msg, 160)}${filesStr}`;
+        })
+        .join('\n');
+
+      const sysPrompt = [
+        `You are a release manager writing crisp, user-friendly Discord release notes for ${repo}.`,
+        'Group the provided commits into clean Discord Markdown sections (omit any empty section):',
+        '### ⚠️ Breaking Changes',
+        '### ✨ New Features',
+        '### 🐛 Bug Fixes',
+        '### 🔧 Improvements & Maintenance',
+        'Rules:',
+        '- Rewrite cryptic commit titles into clear, human-readable bullet points while staying 100% faithful to the actual commits.',
+        '- Include the short commit SHA in backticks (`abc1234`) at the end of each bullet.',
+        '- Combine tiny duplicate/followup fixup commits into one clean bullet.',
+        '- NEVER invent features, version numbers, or fixes that are not in the commit list.',
+        '- Keep total output under 3200 characters. Return ONLY Markdown (no outer code fences).',
+      ].join('\n');
+
+      const prompt = `Repository: ${repo}\nWindow: ${sinceLabel}\n\nCOMMITS:\n${commitLines}`;
+      const aiRes = await analyzeWithFallback(sysPrompt, prompt, truncate(prompt, 5500), [], null, false, 'fast');
+      const cleaned = String(aiRes.text || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/^```(?:markdown|md)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+      if (cleaned.length >= 20) {
+        body = truncate(cleaned, 3600);
+        modeNote = `AI-polished via ${aiRes.provider}`;
+      }
+    } catch (e) {
+      console.warn(new Date().toISOString(), `[CHANGELOG AI WARN] Falling back to zero-AI draft: ${e.message}`);
+    }
+  }
+
+  const shortRepo = repo.split('/').pop() || repo;
+  const draftId = crypto.randomBytes(6).toString('hex');
+  const draft = {
+    id: draftId,
+    guildId: interaction.guildId,
+    requesterId: interaction.user.id,
+    repo,
+    targetChannelId: targetCh.id,
+    targetChannelName: targetCh.name || 'channel',
+    title: `📦 ${shortRepo} Release Changelog (${sinceLabel})`,
+    body,
+    commitCount: commits.length,
+    sinceLabel,
+    createdAtMs: Date.now(),
+  };
+  pendingChangelogs.set(draftId, draft);
+
+  const embed = buildChangelogPreviewEmbed(draft);
+  const row = buildChangelogButtons(draftId, draft.targetChannelName);
+
+  return interaction.editReply({
+    content: `📝 **Changelog Draft Ready** *(${modeNote})* — review, edit, or publish below:`,
+    embeds: [embed],
+    components: [row],
+  });
+}
+
+async function handleChangelogButton(interaction) {
+  if (!isStaffMember(interaction.memberPermissions)) {
+    return interaction.reply({ content: '🔒 Staff only.', flags: MessageFlags.Ephemeral });
+  }
+  const parts = String(interaction.customId || '').split(':');
+  const action = parts[1]; // publish | edit | discard
+  const draftId = parts[2];
+  pruneExpiredChangelogs();
+
+  const draft = pendingChangelogs.get(draftId);
+  if (!draft || draft.guildId !== interaction.guildId) {
+    return interaction.reply({
+      content: '⚠️ This changelog draft expired (drafts stay active for 30 minutes). Run `/changelog` again.',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (action === 'discard') {
+    pendingChangelogs.delete(draftId);
+    return interaction.update({
+      content: '🗑️ Changelog draft discarded.',
+      embeds: [],
+      components: [],
+    });
+  }
+
+  if (action === 'edit') {
+    const modal = new ModalBuilder()
+      .setCustomId(`changelog_modal:${draftId}`)
+      .setTitle('Edit Release Changelog Draft');
+
+    const titleInput = new TextInputBuilder()
+      .setCustomId('cl_title')
+      .setLabel('Announcement Title')
+      .setStyle(TextInputStyle.Short)
+      .setMaxLength(180)
+      .setRequired(true)
+      .setValue(truncate(draft.title, 180));
+
+    const bodyInput = new TextInputBuilder()
+      .setCustomId('cl_body')
+      .setLabel('Changelog Body (Discord Markdown)')
+      .setStyle(TextInputStyle.Paragraph)
+      .setMaxLength(3800)
+      .setRequired(true)
+      .setValue(truncate(draft.body, 3800));
+
+    modal.addComponents(
+      new ActionRowBuilder().addComponents(titleInput),
+      new ActionRowBuilder().addComponents(bodyInput)
+    );
+    return interaction.showModal(modal);
+  }
+
+  if (action === 'publish') {
+    await interaction.deferUpdate();
+    const targetCh =
+      interaction.guild.channels.cache.get(draft.targetChannelId) ||
+      (await interaction.guild.channels.fetch(draft.targetChannelId).catch(() => null));
+    if (!targetCh || !targetCh.isTextBased()) {
+      return interaction.followUp({ content: '⚠️ Could not access the target channel anymore.', flags: MessageFlags.Ephemeral }).catch(() => {});
+    }
+
+    const publishEmbed = new EmbedBuilder()
+      .setColor(0x2ecc71)
+      .setTitle(truncate(draft.title, 250))
+      .setDescription(truncate(draft.body, 3950))
+      .setFooter({ text: `${draft.repo} • Published by ${interaction.member?.displayName || interaction.user.username}` })
+      .setTimestamp();
+
+    const sent = await targetCh.send({ embeds: [publishEmbed] }).catch((e) => {
+      recordError('changelog publish', e);
+      return null;
+    });
+    if (!sent) {
+      return interaction.followUp({
+        content: `❌ Failed to post in <#${draft.targetChannelId}> (check bot Send Messages / Embed Links permissions).`,
+        flags: MessageFlags.Ephemeral,
+      }).catch(() => {});
+    }
+
+    pendingChangelogs.delete(draftId);
+    addAuditLog(
+      interaction.guildId,
+      'commits',
+      interaction.user.tag,
+      `<#${draft.targetChannelId}>`,
+      draft.repo,
+      truncate(draft.title, 120),
+      `Published changelog (${draft.commitCount} commits, ${draft.sinceLabel})`
+    );
+    recordTeamActivity(
+      interaction.guildId,
+      interaction.user.id,
+      interaction.user.tag,
+      'changelog_published',
+      sent.id,
+      draft.title,
+      `Published ${draft.repo} changelog in #${draft.targetChannelName}`
+    );
+
+    return interaction.editReply({
+      content: `🚀 **Published changelog to <#${draft.targetChannelId}>!** ([Jump to announcement](${sent.url}))`,
+      embeds: [publishEmbed],
+      components: [],
+    }).catch(() => {});
+  }
+}
+
+async function handleChangelogModalSubmit(interaction) {
+  if (!isStaffMember(interaction.memberPermissions)) {
+    return interaction.reply({ content: '🔒 Staff only.', flags: MessageFlags.Ephemeral });
+  }
+  const draftId = String(interaction.customId || '').split(':')[1];
+  const draft = pendingChangelogs.get(draftId);
+  if (!draft || draft.guildId !== interaction.guildId) {
+    return interaction.reply({ content: '⚠️ This changelog draft expired. Run `/changelog` again.', flags: MessageFlags.Ephemeral });
+  }
+
+  const nextTitle = (interaction.fields.getTextInputValue('cl_title') || '').trim();
+  const nextBody = (interaction.fields.getTextInputValue('cl_body') || '').trim();
+  if (!nextTitle || !nextBody) {
+    return interaction.reply({ content: '⚠️ Title and changelog body cannot be empty.', flags: MessageFlags.Ephemeral });
+  }
+
+  draft.title = truncate(nextTitle, 180);
+  draft.body = truncate(nextBody, 3800);
+  draft.createdAtMs = Date.now();
+
+  const embed = buildChangelogPreviewEmbed(draft);
+  const row = buildChangelogButtons(draftId, draft.targetChannelName);
+
+  if (typeof interaction.update === 'function') {
+    return interaction.update({
+      content: '✏️ **Draft updated!** Review and press **Publish** when ready:',
+      embeds: [embed],
+      components: [row],
+    });
+  }
+  return interaction.reply({
+    content: '✏️ **Draft updated!** Review and press **Publish** when ready:',
+    embeds: [embed],
+    components: [row],
+    flags: MessageFlags.Ephemeral,
+  });
 }
 
 async function handlePingCommand(interaction) {
@@ -17765,6 +18544,42 @@ async function handleConfigCommand(interaction) {
         : '';
     return interaction.reply({
       content: `${enabledOpt ? '🟢 Enabled' : '⚪ Disabled'} **Auto-Merge High-Confidence Duplicates** (**${enabledOpt ? 'ON' : 'OFF'}**).${depWarn}`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (sub === 'dev-tools') {
+    const scannerOpt = interaction.options.getBoolean('secret_scanner');
+    const previewOpt = interaction.options.getBoolean('permalink_preview');
+    if (scannerOpt === null && previewOpt === null) {
+      return interaction.reply({
+        content:
+          `🛡️ **Developer Security & Utility Toggles**\n` +
+          `• **Secret & Token Leak Auto-Scanner:** **${runtime.secretScannerEnabled ? 'ON' : 'OFF'}**\n` +
+          `• **GitHub Permalink Code Previews (\`#L14-L32\`):** **${runtime.permalinkPreviewEnabled ? 'ON' : 'OFF'}**\n` +
+          `-# Toggle anytime with \`/config dev-tools secret_scanner:True|False permalink_preview:True|False\`.`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    if (!isAdminMember(perms)) {
+      return interaction.reply({
+        content: '🔒 Only an **Administrator** can change `/config dev-tools` toggles.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    const changes = [];
+    if (scannerOpt !== null) {
+      dbSetConfig('secret_scanner_enabled', String(scannerOpt));
+      changes.push(`Secret Leak Auto-Scanner → **${scannerOpt ? 'ON' : 'OFF'}**`);
+    }
+    if (previewOpt !== null) {
+      dbSetConfig('permalink_preview_enabled', String(previewOpt));
+      changes.push(`GitHub Permalink Code Previews → **${previewOpt ? 'ON' : 'OFF'}**`);
+    }
+    reloadRuntimeConfig();
+    addAuditLog(interaction.guildId, 'config', interaction.user.tag, 'dev-tools', '', changes.join(' | '), 'Updated dev-tools toggles');
+    return interaction.reply({
+      content: `✅ Updated Developer Security & Utility settings:\n${changes.map((c) => `• ${c}`).join('\n')}`,
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -19583,6 +20398,15 @@ async function handleAutocompleteInteraction(interaction) {
   try {
     const focused = interaction.options.getFocused(true);
     if (!focused) return interaction.respond([]).catch(() => {});
+
+    if (interaction.commandName === 'changelog' && focused.name === 'repo') {
+      const q = String(focused.value || '').trim().toLowerCase();
+      const choices = runtime.githubRepos
+        .filter((r) => !q || r.toLowerCase().includes(q))
+        .slice(0, 25)
+        .map((r) => ({ name: r, value: r }));
+      return interaction.respond(choices).catch(() => {});
+    }
 
     if (interaction.commandName === 'quickfix' && focused.name === 'id') {
       seedDefaultQuickFixesForGuild(interaction.guildId, true);
@@ -21968,6 +22792,8 @@ const SAFE_NL_SETTINGS = {
   auto_refresh_summary: { dbKey: 'auto_refresh_summary_enabled', label: 'Auto-Refresh Pinned Summary', type: 'bool', getCur: () => runtime.autoRefreshSummaryEnabled, cmdArg: 'auto_refresh_summary' },
   skills: { dbKey: 'skills_enabled', label: 'Playbook (skills.md)', type: 'bool', getCur: () => runtime.skillsEnabled, cmdArg: '', slashBase: '/skills' },
   nl_commands: { dbKey: 'nl_commands_enabled', label: 'Natural-Language AI Commands', type: 'bool', getCur: () => runtime.nlCommandsEnabled, cmdArg: 'enabled', slashBase: '/config nl-commands' },
+  secret_scanner: { dbKey: 'secret_scanner_enabled', label: 'Secret & Token Leak Auto-Scanner', type: 'bool', getCur: () => runtime.secretScannerEnabled, cmdArg: 'secret_scanner', slashBase: '/config dev-tools' },
+  permalink_preview: { dbKey: 'permalink_preview_enabled', label: 'GitHub Permalink Code Previews', type: 'bool', getCur: () => runtime.permalinkPreviewEnabled, cmdArg: 'permalink_preview', slashBase: '/config dev-tools' },
 };
 
 function pruneExpiredNlActions() {
