@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://agent-m00n.github.io/devhelper-bot/sitemap.xml
