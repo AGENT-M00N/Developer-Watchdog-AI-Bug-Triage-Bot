@@ -125,7 +125,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.23.0';
+const BOT_VERSION = '12.23.1';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -7112,8 +7112,8 @@ async function runAutoSummaryRefresh(threadId, opts = {}) {
 
     const introBanner =
       mode === 'suggestion'
-        ? '📋 **Dev Plan (auto-updated with latest thread details).** *(Mention `@DevHelper` in this thread to ask questions.)*'
-        : '📋 **Bug Summary (auto-updated with latest thread details).** *(Mention `@DevHelper` in this thread to ask questions.)*';
+        ? `📋 **Dev Plan (auto-updated with latest thread details).** *(Mention \`@${BOT_NAME}\` in this thread to ask questions.)*`
+        : `📋 **Bug Summary (auto-updated with latest thread details).** *(Mention \`@${BOT_NAME}\` in this thread to ask questions.)*`;
 
     const firstContent = report.replyContent ? `${introBanner}\n\n${report.replyContent}` : introBanner;
     const actionRow = !runtime.stickyPollEnabled ? buildBugActionRow(thread.id, mode) : null;
@@ -10085,7 +10085,7 @@ async function runBugAssistantCheck(threadId, opts = {}) {
   }
 
   const footer = isFinalTurn
-    ? '\n-# 🤖 Auto-assist is now OFF for this thread • Mention `@DevHelper` anytime to ask about this bug'
+    ? `\n-# 🤖 Auto-assist is now OFF for this thread • Mention \`@${BOT_NAME}\` anytime to ask about this bug`
     : '\n-# 🤖 Bug Intake Assistant • Reply here so the dev team has everything they need';
 
   const cleanReply = truncate(replyMessage, 1850) + footer;
@@ -13070,7 +13070,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (!interaction.guild || !interaction.guildId) {
       if (interaction.isRepliable()) {
         await interaction
-          .reply({ content: 'ℹ️ Please use DevHelper inside the Discord server, not in DMs.', flags: MessageFlags.Ephemeral })
+          .reply({ content: `ℹ️ Please use ${BOT_NAME} inside the Discord server, not in DMs.`, flags: MessageFlags.Ephemeral })
           .catch(() => {});
       }
       return;
@@ -13514,7 +13514,7 @@ const HELP_COMMANDS = {
     category: 'triage',
     perm: 'Staff (Manage Messages)',
     usage: '/snooze set [minutes] [reason] | off | list',
-    summary: 'Temporarily silences all unsolicited bot messages (auto-triage, duplicate alerts, status cards, sticky polls, intake & FAQs) in the current thread or channel while devs diagnose — or just ping `@DevHelper shut up` / `snooze 2h`!',
+    summary: `Temporarily silences all unsolicited bot messages (auto-triage, duplicate alerts, status cards, sticky polls, intake & FAQs) in the current thread or channel while devs diagnose — or just ping \`@${BOT_NAME} shut up\` / \`snooze 2h\`!`,
     options: [
       '`set [minutes] [reason]` — Pause bot here for 5–1440 min (default 60 min).',
       '`off` — Immediately wake the bot back up here.',
@@ -13708,7 +13708,7 @@ const HELP_COMMANDS = {
     usage: '/topbugs [app] [limit] [public]',
     summary: 'Zero-AI ranking of open bugs ordered by impact (`Me too` votes + priority tags + age) so devs know what to tackle first.',
     options: [
-      '`app` *(optional)* — `All apps`, `your project only`, or `DevHelper only`.',
+      '`app` *(optional)* — Filter by `All apps` or a specific tracked repo/app.',
       '`limit` *(optional, 5–20, default 10)* — Number of bugs to display.',
       '`public` *(optional, default False)* — Post visibly in chat.',
     ],
@@ -13746,7 +13746,7 @@ const HELP_COMMANDS = {
       '`append rule:<text> [section]` — Quickly add one rule/gotcha bullet from mobile.',
       '`upload file:<.md/.txt>` — Replace `skills.md` by uploading a Markdown file (max 24 KB).',
       '`history` / `rollback id:<#>` — Browse past revisions and restore any version.',
-      '`reset` *(Admin)* — Reset to the built-in your project starter playbook.',
+      '`reset` *(Admin)* — Reset to the built-in starter playbook.',
     ],
     example: '/skills disable',
   },
@@ -13754,13 +13754,13 @@ const HELP_COMMANDS = {
     category: 'playbook',
     perm: 'Staff (Manage Messages)',
     usage: '/memory add|list|remove',
-    summary: 'Teaches the bot short persistent server/project facts that it always remembers during `@DevHelper` Q&A.',
+    summary: `Teaches the bot short persistent server/project facts that it always remembers during \`@${BOT_NAME}\` Q&A.`,
     options: [
       '`add note:<text>` — Save a new staff knowledge note.',
       '`list` — View all saved notes and their IDs.',
       '`remove id:<#>` — Delete a note by ID.',
     ],
-    example: '/memory add note:"Next your project beta drops Friday"',
+    example: `/memory add note:"Next ${PROJECT_NAME} beta drops Friday"`,
   },
   team: {
     category: 'playbook',
@@ -13800,7 +13800,7 @@ const HELP_COMMANDS = {
     category: 'admin',
     perm: 'Staff (Manage Messages)',
     usage: '/cancel [all]',
-    summary: 'Immediately aborts an in-progress summary, verification, audit, or `@DevHelper` Q&A job.',
+    summary: `Immediately aborts an in-progress summary, verification, audit, or \`@${BOT_NAME}\` Q&A job.`,
     options: [
       '`all` *(optional, default False)* — Cancel all active jobs in this server instead of just this channel.',
     ],
@@ -13821,15 +13821,15 @@ const HELP_COMMANDS = {
     category: 'admin',
     perm: 'Administrator (list: Staff)',
     usage: '/forums exclude|include|set|unset|list',
-    summary: 'Live-manages which Discord channels, forums, or categories are excluded or included—and assigns each forum its app (your project / Both), post type, importance level, and significance notes with zero code edits.',
+    summary: 'Live-manages which Discord channels, forums, or categories are excluded or included—and assigns each forum its tracked app/repo, post type, importance level, and significance notes with zero code edits.',
     options: [
       '`exclude [channel] [channel_id] [reason]` — Completely exclude any forum, text channel, or category (purges cached threads & ignores all activity).',
       '`include [channel] [channel_id]` — Re-include a previously excluded channel/forum and sync its threads back.',
-      '`set [forum] [channel_id] [app] [type] [importance] [notes]` — Include & configure a forum\'s app (`your project`/`DevHelper`/`Both`), type (`Bug`/`Suggestion`), importance (`Critical`/`High`/`Normal`/`Low`), and notes.',
+      '`set [forum] [channel_id] [app] [type] [importance] [notes]` — Include & configure a forum\'s app (`auto`/`both`/repo name), type (`Bug`/`Suggestion`), importance (`Critical`/`High`/`Normal`/`Low`), and notes.',
       '`unset [forum] [channel_id]` — Reset a forum back to automatic detection.',
       '`list` *(Staff)* — View all excluded channels/forums, configured forum rules, and visible server forums.',
     ],
-    example: '/forums set forum:#project-bugs app:my-app type:Bug Reports importance:High notes:"Official public your project bugs"',
+    example: `/forums set forum:#project-bugs app:my-app type:Bug Reports importance:High notes:"Official public ${PROJECT_NAME} bugs"`,
   },
   config: {
     category: 'admin',
@@ -13921,7 +13921,7 @@ function buildHelpCategoryMenu(selected = 'overview', ownerId = '') {
 }
 
 function buildHelpCategoryEmbed(category) {
-  const footer = `DevHelper v${BOT_VERSION} • Built by AGENT-M00N (Discord: agent_moon) • /help command:<name>`;
+  const footer = `${BOT_NAME} v${BOT_VERSION} • Built by AGENT-M00N (Discord: agent_moon) • /help command:<name>`;
 
   if (category === 'triage') {
     return new EmbedBuilder()
@@ -13954,7 +13954,7 @@ function buildHelpCategoryEmbed(category) {
           '• **`/createissue [repo] [title] [include_transcript]`** *(Staff)* — Drafts a privacy-safe GitHub issue from a thread with full-body preview & confirm button (strips usernames & `@mentions`).',
           '• **`/issues [query]`** *(Staff)* — Lists or searches all open GitHub issues tracked across configured repos.',
           '• **`/topbugs [app] [limit] [public]`** *(Staff)* — Zero-AI ranking of open bugs by `Me too` votes, priority tags & age.',
-          '• **`/digest [days] [public]`** *(Staff)* — Zero-AI digest: opened vs closed, open bugs by app (your project), oldest quiet bugs, and active contributors.',
+          '• **`/digest [days] [public]`** *(Staff)* — Zero-AI digest: opened vs closed, open bugs by app, oldest quiet bugs, and active contributors.',
           '• **`/changelog [repo] [since_days] [target_channel] [use_ai]`** *(Staff)* — Drafts a grouped release changelog from commits since the latest release tag with Edit & Publish buttons.',
           '• **`/syncrepos`** *(Staff)* — Manually syncs local GitHub files, commits, releases, CI runs, open GitHub issues, and forum memory.',
         ].join('\n\n')
@@ -13970,7 +13970,7 @@ function buildHelpCategoryEmbed(category) {
       .setDescription(
         [
           '• **`/quickfix list|post|add|edit|toggle|remove|settings|reset`** *(Staff / Admin)* — Auto-post & pin simple user-fixable steps in bug threads with **This Fixed It** / **Didn\'t Work** buttons (plus **Apps → Pin as Quick Fix**).',
-          '• **`/faq list|post|add|edit|toggle|remove|test|settings|reset`** *(Staff / Admin)* — Zero-AI anti-flood FAQ auto-responder for `#general` (pre-loaded with 8 your project FAQs, live editable).',
+          '• **`/faq list|post|add|edit|toggle|remove|test|settings|reset`** *(Staff / Admin)* — Anti-flood FAQ auto-responder for `#general` (live editable via `/faq`).',
           '• **`/skills enable|disable|status|view|edit|append|upload|history|rollback|reset`** *(Staff / Admin)* — Turn `skills.md` ON/OFF, inspect exact per-call token cost, or live-edit it from Discord with zero restarts.',
           '• **`/memory add|list|remove`** *(Staff)* — Save short persistent server/project facts the bot recalls in Q&A.',
           '• **`/team link|unlink|list|activity`** *(Staff)* — Map Discord members ↔ GitHub usernames and inspect recent commits, tag edits & replies.',
@@ -13987,7 +13987,7 @@ function buildHelpCategoryEmbed(category) {
       .setTitle('⚙️ Admin, Config & Health Commands')
       .setDescription(
         [
-          '• **`/forums exclude|include|set|unset|list`** *(Admin / Staff)* — Exclude/include any forum, channel, or category by picker or ID, and assign each forum its app (`your project`/`DevHelper`), type, importance (`Critical`–`Low`) & notes live.',
+          '• **`/forums exclude|include|set|unset|list`** *(Admin / Staff)* — Exclude/include any forum, channel, or category by picker or ID, and assign each forum its app/repo, type, importance (`Critical`–`Low`) & notes live.',
           '• **`/selfedit edit|apply|rollback|history|setup|status`** *(Owner Only)* — Edit this bot\'s `index.js` on GitHub with `vm.Script` syntax check, downloadable `.diff` preview, 1-tap Wispbyte push-deploy & instant rollback.',
           '• **`/config ...`** *(Admin / Staff)* — Manage encrypted API keys (`key-add/list/remove/test`), custom AI providers (`provider-add/list/remove`), model lists (`models`), GitHub repos (`repo`), forum tags (`tags`, `setup-tags`), channels (`confirm-channel`, `alert-channel`), DeepWiki, intake turns & all live toggles (`settings`).',
           '• **`/backup [include_salt] [post_to_log]`** *(Admin)* — Creates a verified, WAL-safe SQLite snapshot (`VACUUM INTO` + `integrity_check`) plus `.bot-secret.salt` & `skills.md`.',
@@ -14007,13 +14007,13 @@ function buildHelpCategoryEmbed(category) {
       .setTitle('🤖 Autonomous Features, @Mentions & Buttons')
       .setDescription(
         [
-          '• **`@DevHelper <question or tag command>`** *(Staff)* — 3-lane smart Q&A plus natural-language tag updates (e.g. `change tag of the yt fallback bug to fixed`) with Confirm buttons & watcher pings.',
+          `• **\`@${BOT_NAME} <question or tag command>\`** *(Staff)* — 3-lane smart Q&A plus natural-language tag updates (e.g. \`change tag of the login bug to fixed\`) with Confirm buttons & watcher pings.`,
           '• **📊 Sticky Poll Bar (`🙋 Me too` • `🔔 Notify when fixed` • `📣 Notify Devs`)** — Automatically stays silent at the bottom of active bug/suggestion threads even while people chat, pings watchers when fixed, and auto-alerts devs (with optional role ping) at configurable vote milestones (`dev_vote_threshold`) or via staff 1-click escalation.',
           '• **Zero-AI Android Logcat Pre-Parser & Crash Fingerprinting** — Distills giant Android logcats down to crash traces + app frames before calling AI, and catches exact duplicate crashes with 0 AI tokens.',
           '• **GitHub ↔ Discord Sync, Duplicate Merging & Release Pings** — Auto-proposes `FIXED` when linked GitHub issues close, merges votes/watchers on `DUPLICATE` threads, distinguishes Fixed-in-Code vs Live-in-APK, and pings watchers again when the APK release drops.',
           '• **Right-Click Context Menus (`Apps → Move to Bug Reports` / `Run Bug Summary` / `Mark Thread Fixed`)** — 1-click chat-to-forum bundling (±4m messages + media + user mention) and fast triage.',
           '• **Auto-Pinned & Auto-Updating Summaries + Regression Heads-Up** — Auto-pins summaries with a `📋 Jump to Summary` link in the sticky bar, edits them in place when new details arrive (or linked duplicates update), and flags matches against previously `FIXED` bugs.',
-          '• **Strict App Isolation & Deferred Duplicate Watch** — Keeps your project separate; defers duplicate checks until the app is named.',
+          '• **Strict App Isolation & Deferred Duplicate Watch** — Keeps multi-repo projects separate; defers duplicate checks until the app is named.',
           '• **OP Fixed & Community Reopen** — Auto-tags `FIXED` when the OP confirms resolution, and reopens to `BUG` if multiple users confirm it is still happening.',
           '• **GitHub Watchdogs & Weekly Maintenance** — ETag polling for commits, releases, open issues & CI failures, plus optional weekly auto-backup and weekly staff digest (`/config settings`).',
         ].join('\n\n')
@@ -14026,7 +14026,7 @@ function buildHelpCategoryEmbed(category) {
   const stats = getSkillsSummaryStats();
   return new EmbedBuilder()
     .setColor(0x5865f2)
-    .setTitle(`🦆 DevHelper Command Guide (v${BOT_VERSION})`)
+    .setTitle(`🦆 ${BOT_NAME} Command Guide (v${BOT_VERSION})`)
     .setDescription(
       'Use the **category menu below** to browse details, or run **`/help command:<name>`** for exact options & examples on any command.'
     )
@@ -14050,7 +14050,7 @@ function buildHelpCategoryEmbed(category) {
       {
         name: '🤖 Quick Status & Mentions',
         value:
-          `• Staff can ping **\`@DevHelper <question>\`** anywhere for instant thread/code/commit Q&A.\n` +
+          `• Staff can ping **\`@${BOT_NAME} <question>\`** anywhere for instant thread/code/commit Q&A.\n` +
           `• Active playbook: \`skills.md\` (**${runtime.skillsEnabled ? 'ON' : 'OFF'}**, ${stats.sections.length} sections) • Auto-assist: \`${runtime.assistMode}\``,
       }
     )
@@ -14075,7 +14075,7 @@ function buildHelpSingleCommandEmbed(cmdName) {
       },
       { name: 'Example', value: `\`${info.example}\`` }
     )
-    .setFooter({ text: `DevHelper v${BOT_VERSION} • Built by AGENT-M00N (Discord: agent_moon)` })
+    .setFooter({ text: `${BOT_NAME} v${BOT_VERSION} • Built by AGENT-M00N (Discord: agent_moon)` })
     .setTimestamp();
 
   return embed;
@@ -14409,7 +14409,7 @@ function buildStatusEmbed(guild, tab = 'all') {
 
   return new EmbedBuilder()
     .setColor(healthyAiCount > 0 && isRegHere ? 0x2ecc71 : 0xf39c12)
-    .setTitle(`📊 DevHelper Master Status — v${BOT_VERSION}`)
+    .setTitle(`📊 ${BOT_NAME} Master Status — v${BOT_VERSION}`)
     .setDescription(
       `**Server:** ${guild.name} • **Uptime:** \`${upStr}\` • **RAM:** \`${memMb} MB\` • **Ping:** \`${client.ws.ping}ms\`\n` +
         `**Commands:** ${isRegHere ? '🟢' : '🔴'} **${slashCmds.length}** slash (**${totalSubs}** sub) + **${ctxCmds.length}** right-click apps\n` +
@@ -14465,7 +14465,7 @@ function buildBotFeatureGuideContext(guildId) {
     .join(', ');
 
   return (
-    `Bot Version: DevHelper v${BOT_VERSION}\n` +
+    `Bot Version: ${BOT_NAME} v${BOT_VERSION}\n` +
     `Tracked GitHub Repos: ${runtime.githubRepos.join(', ')}\n\n` +
     `LIVE FEATURE TOGGLES ON THIS SERVER:\n${toggles.map((t) => `• ${t}`).join('\n')}\n\n` +
     `RIGHT-CLICK MESSAGE APPS: ${ctxApps}\n` +
@@ -15250,7 +15250,7 @@ function applySelfEditHunks(origSource, edits) {
 
 function buildSelfEditDiffText(meta, appliedHunks) {
   const out = [
-    `# DevHelper Self-Edit Diff`,
+    `# ${BOT_NAME} Self-Edit Diff`,
     `# Repo: ${meta.repo}@${meta.branch} | File: ${meta.filePath}`,
     `# Base Commit: ${meta.baseCommitSha ? meta.baseCommitSha.slice(0, 7) : 'unknown'} | Syntax Check: PASSED (vm.Script)`,
     `# Commit Message: ${meta.commitMessage}`,
@@ -17198,7 +17198,7 @@ async function handleForumsCommand(interaction) {
             (r.notes ? ` — *${truncate(r.notes, 110)}*` : '')
           );
         })
-      : ['*(none — use `/forums set` to assign a forum to your project or set its importance)*'];
+      : [`*(none — use \`/forums set\` to assign a forum to ${PROJECT_NAME} or set its importance)*`];
 
     const activeForums = [];
     if (interaction.guild) {
@@ -17270,7 +17270,7 @@ async function handleForumsCommand(interaction) {
     );
     return interaction.reply({
       content:
-        `🚫 **Excluded <#${targetId}> (\`${targetId}\`)** from DevHelper.\n` +
+        `🚫 **Excluded <#${targetId}> (\`${targetId}\`)** from ${BOT_NAME}.\n` +
         `• Purged **${purged}** cached thread(s) from SQLite memory.\n` +
         `• The bot will completely ignore all posts, messages, \`@mentions\`, auto-tags, \`/assist\`, and digests from this channel/forum` +
         (reason ? `\n• **Reason:** *${reason}*` : '') +
@@ -18510,7 +18510,7 @@ async function handleConfigCommand(interaction) {
       return interaction.reply({
         content:
           `🗣️ **Natural-Language AI Commands:** **${runtime.nlCommandsEnabled ? 'ON' : 'OFF'}**\n` +
-          `• Staff/devs can ping \`@DevHelper\` in any language (English, Hinglish, Hindi, Gujarati, Russian, etc.) to trigger safe actions.\n` +
+          `• Staff/devs can ping \`@${BOT_NAME}\` in any language (English, Hinglish, Hindi, Gujarati, Russian, etc.) to trigger safe actions.\n` +
           `• **Mandatory Confirmation:** Every action shows a clear preview + equivalent \`/command\` + **✅ Confirm & Run** / **❌ Cancel** buttons before anything changes.\n` +
           `• **Sensitive Guardrail:** API keys, tokens, backups, repo deletions & full wipes are always hard-blocked from chat.\n` +
           `• Toggle anytime with \`/config nl-commands enabled:True|False\`.`,
@@ -18931,7 +18931,7 @@ async function handleVerifyBugCommand(interaction) {
   }
   if (isChannelInExcludedForum(channel)) {
     return interaction.reply({
-      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from DevHelper. Manage excluded forums with \`/forums\`.`,
+      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from ${BOT_NAME}. Manage excluded forums with \`/forums\`.`,
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -19273,7 +19273,7 @@ async function handleAssistCommand(interaction) {
   }
   if (isChannelInExcludedForum(channel)) {
     return interaction.reply({
-      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from DevHelper. Manage excluded forums with \`/forums\`.`,
+      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from ${BOT_NAME}. Manage excluded forums with \`/forums\`.`,
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -21170,7 +21170,7 @@ async function handleMessageContextMenu(interaction) {
   }
   if (isChannelInExcludedForum(channel)) {
     return interaction.reply({
-      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from DevHelper.`,
+      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from ${BOT_NAME}.`,
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -21536,7 +21536,7 @@ async function handleCreateIssueCommand(interaction) {
   }
   if (isChannelInExcludedForum(channel)) {
     return interaction.reply({
-      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from DevHelper. Manage excluded forums with \`/forums\`.`,
+      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from ${BOT_NAME}. Manage excluded forums with \`/forums\`.`,
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -23069,7 +23069,7 @@ async function buildValidatedNlActionPlan(message, p, ctx) {
     return {
       title: 'Change Forum Tags',
       isAdminAction: false,
-      equivCmd: `@DevHelper tag ${finalNames.join(', ')}`,
+      equivCmd: `@${BOT_NAME} tag ${finalNames.join(', ')}`,
       detailsText:
         `**Thread:** <#${targetThread.id}> (**${truncate(targetThread.name, 90)}**)\n` +
         `**Before:** ${tInfo.appliedTags.length ? tInfo.appliedTags.map((t) => `\`${t}\``).join(', ') : '*(none)*'}\n` +
@@ -23210,7 +23210,7 @@ async function buildValidatedNlActionPlan(message, p, ctx) {
     return {
       title: 'Link Thread to GitHub Issue',
       isAdminAction: false,
-      equivCmd: `@DevHelper link ${issue ? issue.issue_key : cleanRef}`,
+      equivCmd: `@${BOT_NAME} link ${issue ? issue.issue_key : cleanRef}`,
       detailsText:
         `**Thread:** <#${targetThread.id}>\n` +
         `**GitHub Issue:** ${issue ? `**${issue.issue_key}** — ${truncate(issue.title, 90)}` : `\`${cleanRef}\` *(will sync on confirm)*`}\n` +
@@ -23834,7 +23834,7 @@ async function handleMentionMessage(message) {
   if (!question && !hasDirectAttachment) {
     await message
       .reply(
-        'Ask me anything after pinging! Examples:\n• `@DevHelper what is the artist name?`\n• `@DevHelper what open bugs or commits happened today?`\n• `@DevHelper how much quota is left?`'
+        `Ask me anything after pinging! Examples:\n• \`@${BOT_NAME} what open bugs or commits happened today?\`\n• \`@${BOT_NAME} how much quota is left?\`\n• \`@${BOT_NAME} check if this bug is fixed in main\``
       )
       .catch(() => {});
     return;
@@ -24018,7 +24018,7 @@ async function handleMentionMessage(message) {
         2500
       );
       if (refText) {
-        currentThreadBlock = `MESSAGE BEING REPLIED TO (DevHelper):
+        currentThreadBlock = `MESSAGE BEING REPLIED TO (${BOT_NAME}):
 ${refText}`;
       }
     } else if (hasDirectAttachment) {
@@ -24073,7 +24073,7 @@ ${refText}`;
       const buildSelfPrompt = (guideSlice, codeSlice) =>
         `Asked by: ${message.member?.displayName || message.author.username} (${isAdminMember(perms) ? 'Admin' : 'Staff'})\n` +
         `Question: ${question || '(see attached file/image)'}\n\n` +
-        `=== DEVHELPER LIVE COMMANDS & FEATURE TOGGLES ===\n${guideSlice}\n\n` +
+        `=== ${BOT_NAME.toUpperCase()} LIVE COMMANDS & FEATURE TOGGLES ===\n${guideSlice}\n\n` +
         (codeSlice ? `=== RELEVANT SECTIONS OF MY OWN SOURCE CODE (index.js, exact 1-based lines) ===\n${codeSlice}\n\n` : '') +
         (recentErrs ? `=== RECENT BOT RUNTIME ERRORS ===\n${recentErrs}\n\n` : '') +
         (currentThreadBlock ? `CURRENT THREAD CONTEXT:\n${trimMiddle(currentThreadBlock, 2200)}\n\n` : '') +
@@ -24325,7 +24325,7 @@ async function generateThreadAnalysisReport(channel, mode, repoChoice, signal, o
   let providerUsed = '';
 
   const autoNote = isAuto
-    ? ' • Auto-assist OFF — OP or staff can mention @DevHelper for questions'
+    ? ` • Auto-assist OFF — OP or staff can mention @${BOT_NAME} for questions`
     : '';
 
   try {
@@ -24512,11 +24512,11 @@ async function runAutoSummaryForThread(thread, actorLabel = 'bot (auto-summary)'
     const introBanner =
       mode === 'suggestion'
         ? assistGathered
-          ? '📋 **All details gathered — automated Dev Plan ready.** *(Auto-assist is now OFF — OP or staff can mention `@DevHelper` for quick questions.)*'
-          : '📋 **Automated Dev Plan ready.** *(Mention `@DevHelper` in this thread to ask questions.)*'
+          ? `📋 **All details gathered — automated Dev Plan ready.** *(Auto-assist is now OFF — OP or staff can mention \`@${BOT_NAME}\` for quick questions.)*`
+          : `📋 **Automated Dev Plan ready.** *(Mention \`@${BOT_NAME}\` in this thread to ask questions.)*`
         : assistGathered
-          ? '📋 **All required bug info gathered — automated Bug Summary ready for devs.** *(Auto-assist is now OFF — OP or staff can mention `@DevHelper` for quick questions.)*'
-          : '📋 **Automated Bug Summary ready for devs.** *(Mention `@DevHelper` in this thread to ask questions.)*';
+          ? `📋 **All required bug info gathered — automated Bug Summary ready for devs.** *(Auto-assist is now OFF — OP or staff can mention \`@${BOT_NAME}\` for quick questions.)*`
+          : `📋 **Automated Bug Summary ready for devs.** *(Mention \`@${BOT_NAME}\` in this thread to ask questions.)*`;
 
     const firstContent = report.replyContent ? `${introBanner}\n\n${report.replyContent}` : introBanner;
     const actionRow = !runtime.stickyPollEnabled ? buildBugActionRow(thread.id, mode) : null;
@@ -24600,7 +24600,7 @@ async function handleThreadAnalysis(interaction, mode) {
   }
   if (isChannelInExcludedForum(channel)) {
     return interaction.reply({
-      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from DevHelper. Manage excluded forums with \`/forums\`.`,
+      content: `ℹ️ Forum <#${channel.parentId}> is currently excluded from ${BOT_NAME}. Manage excluded forums with \`/forums\`.`,
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -24913,7 +24913,7 @@ async function downloadBuffer(url, maxBytes, signal) {
 const LOGCAT_LINE_RE = /^(?:\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+\d+\s+([VDIWEFA])\s+([^:]+):|([VDIWEFA])\/([^(]+)\(\s*\d+\):)/;
 const LOGCAT_APP_FRAME_RE = /\b(media3|exoplayer|androidx|okhttp|retrofit|ktor|room|compose|network|http|audio|player|playback|oauth|auth|database|sqlite|crash|exception)\b/i;
 const LOGCAT_NOISE_TAG_RE = /\b(Choreographer|ViewRootImpl|InputMethodManager|SurfaceControl|BufferQueue|OpenGLRenderer|libEGL|gralloc|hwcomposer|InsetsController|InsetsSourceConsumer|BLASTBufferQueue|GraphicBuffer|FrameEvents|ActivityThread|CompatibilityChangeReporter|TrafficStats|chatty)\b/i;
-const LOGCAT_DEVICE_META_RE = /\b(Android\s+\d|SDK\s*[:=]?\s*\d{2}|API\s+\d{2}|Build\.MODEL|ro\.build|Device:|Model:|Manufacturer:|App\s+Version|VersionName|versionCode|ABI:|your project\s+v?\d|DevHelper\s+v?\d)\b/i;
+const LOGCAT_DEVICE_META_RE = /\b(Android\s+\d|SDK\s*[:=]?\s*\d{2}|API\s+\d{2}|Build\.MODEL|ro\.build|Device:|Model:|Manufacturer:|App\s+Version|VersionName|versionCode|ABI:|[A-Za-z][A-Za-z0-9._-]{1,30}\s+v\d+\.\d+)\b/i;
 
 function preprocessAndroidLogcat(rawText, maxChars = MAX_TEXT_FILE_CHARS) {
   const text = String(rawText || '');
