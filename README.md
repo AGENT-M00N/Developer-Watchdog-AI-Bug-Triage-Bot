@@ -9,7 +9,7 @@ An autonomous, self-hosted **Discord developer watchdog**, **AI bug-triage assis
 
 Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node:sqlite` (WAL mode + FTS5 full-text search) and `node:crypto` (AES-256-GCM encryption) — no external database server, no Docker stack, and no native C++ build tools required. Battle-tested in production managing 160+ tracked forum threads.
 
-📖 **Docs & Website:** [agent-m00n.github.io/devhelper-bot](https://agent-m00n.github.io/devhelper-bot/)
+📖 **Docs & Website:** [https://agent-m00n.github.io/Developer-Watchdog-AI-Bug-Triage-Bot/](https://agent-m00n.github.io/devhelper-bot/)
 
 ---
 
