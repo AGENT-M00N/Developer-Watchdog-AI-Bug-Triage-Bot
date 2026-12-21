@@ -4190,10 +4190,14 @@ async function mirrorGithubIssueUpdatesToDiscord(issue, opts = {}) {
       const ghLogin = String(c.user?.login || 'github-user');
       const assoc = String(c.author_association || '').toUpperCase();
       const roleBadge = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc) ? ' *(Dev/Maintainer)*' : '';
-      const cleanBody = String(c.body || '')
-        .replace(/\r\n/g, '\n')
-        .replace(/<!--[\s\S]*?-->/g, '')
-        .trim();
+      const rawBody = String(c.body || '').replace(/\r\n/g, '\n');
+      let cleanBody = rawBody;
+      let previousBody;
+      do {
+        previousBody = cleanBody;
+        cleanBody = cleanBody.replace(/<!--[\s\S]*?-->/g, '');
+      } while (cleanBody !== previousBody);
+      cleanBody = cleanBody.trim();
       if (!cleanBody) continue;
       const cUrl = String(c.html_url || issue.html_url || '');
 
@@ -13456,7 +13460,7 @@ client.on(Events.MessageCreate, async (message) => {
     }
 
     // 1.5. GitHub Permalink Code Previews (#L14-L32)
-    if (runtime.permalinkPreviewEnabled && String(message.content || '').includes('github.com/')) {
+    if (runtime.permalinkPreviewEnabled && /#L\d+/i.test(String(message.content || ''))) {
       handleGithubPermalinkPreview(message).catch((e) =>
         console.warn(new Date().toISOString(), `[PERMALINK PREVIEW WARN] ${e.message}`)
       );
@@ -16294,7 +16298,54 @@ const CODE_LANG_BY_EXT = {
   gradle: 'gradle', toml: 'toml', ini: 'ini', diff: 'diff',
 };
 
-const GITHUB_PERMALINK_RE = /https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/blob\/([^/\s#?]+)\/([^\s#?>)]+)#L(\d+)(?:-L(\d+))?/gi;
+const URL_CANDIDATE_RE = /https?:\/\/[^\s<>)"'`]+/gi;
+const GITHUB_BLOB_PATH_RE = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/blob\/([^/]+)\/(.+)$/;
+const GITHUB_LINE_HASH_RE = /^#L(\d+)(?:-L(\d+))?$/i;
+const ALLOWED_GITHUB_HOSTS = new Set(['github.com', 'www.github.com']);
+
+function extractGithubPermalinks(text, maxMatches = 2) {
+  const raw = String(text || '');
+  if (!/#L\d+/i.test(raw)) return [];
+
+  URL_CANDIDATE_RE.lastIndex = 0;
+  const matches = [];
+  const seen = new Set();
+  let m;
+  while ((m = URL_CANDIDATE_RE.exec(raw)) !== null) {
+    const candidate = m[0].replace(/[.,;:!?]+$/, '');
+    let parsed;
+    try {
+      parsed = new URL(candidate);
+    } catch (_) {
+      continue;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+    if (!ALLOWED_GITHUB_HOSTS.has(parsed.hostname.toLowerCase())) continue;
+
+    const pathMatch = GITHUB_BLOB_PATH_RE.exec(parsed.pathname);
+    const hashMatch = GITHUB_LINE_HASH_RE.exec(parsed.hash);
+    if (!pathMatch || !hashMatch) continue;
+
+    const [, owner, repoName, ref, filePath] = pathMatch;
+    const startLine = Math.max(1, Number(hashMatch[1]) || 1);
+    const endLine = hashMatch[2] ? Math.max(1, Number(hashMatch[2]) || 1) : null;
+    const key = `${owner}/${repoName}@${ref}:${filePath}#L${startLine}-${endLine || startLine}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    matches.push({
+      url: parsed.href,
+      owner,
+      repoName,
+      ref,
+      filePath,
+      startLine,
+      endLine,
+    });
+    if (matches.length >= maxMatches) break;
+  }
+  return matches;
+}
 
 async function fetchCodeLinesForPermalink(owner, repoName, ref, rawFilePath) {
   const fullRepo = `${owner}/${repoName}`;
@@ -16336,27 +16387,7 @@ async function handleGithubPermalinkPreview(message) {
   if (isChannelInExcludedForum(message.channel) || isChannelSnoozed(message.channel.id)) return false;
 
   const text = String(message.content || '');
-  if (!text.includes('github.com/') || !text.includes('#L')) return false;
-
-  GITHUB_PERMALINK_RE.lastIndex = 0;
-  const matches = [];
-  const seen = new Set();
-  let m;
-  while ((m = GITHUB_PERMALINK_RE.exec(text)) !== null) {
-    const key = `${m[1]}/${m[2]}@${m[3]}:${m[4]}#L${m[5]}-${m[6] || m[5]}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    matches.push({
-      url: m[0],
-      owner: m[1],
-      repoName: m[2],
-      ref: m[3],
-      filePath: m[4],
-      startLine: Math.max(1, Number(m[5]) || 1),
-      endLine: m[6] ? Math.max(1, Number(m[6]) || 1) : null,
-    });
-    if (matches.length >= 2) break;
-  }
+  const matches = extractGithubPermalinks(text, 2);
   if (matches.length === 0) return false;
 
   // Per-channel 8s cooldown to prevent spam when people paste bursts of links
