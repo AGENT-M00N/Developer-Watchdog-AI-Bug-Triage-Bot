@@ -125,7 +125,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.23.1';
+const BOT_VERSION = '12.23.2';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -263,8 +263,10 @@ const SUMMARY_REFRESH_COOLDOWN_MS = 15 * 60 * 1000; // minimum 15m between autom
 const SUMMARY_MAX_AUTO_REFRESHES = 3; // cap automatic summary edits per thread to protect AI quota
 const CHAT_BUNDLE_WINDOW_MS = 15 * 60 * 1000; // bundle same-author messages within +/-15m steps when moving from #general
 const CHAT_BUNDLE_MAX_SPAN_MS = 30 * 60 * 1000; // chain-extend chat bug conversations up to 30m total span
-const CHAT_BUG_OFFER_USER_CD_MS = 10 * 60 * 1000; // 10m cooldown per user for 1-tap bug report offer in chat
-const CHAT_BUG_OFFER_CH_CD_MS = 3 * 60 * 1000; // 3m cooldown per channel for 1-tap bug report offer in chat
+const CHAT_BUG_OFFER_USER_CD_MS = 20 * 60 * 1000; // 20m cooldown per user for 1-tap bug report offer in chat
+const CHAT_BUG_OFFER_CH_CD_MS = 10 * 60 * 1000; // 10m cooldown per channel for 1-tap bug report offer in chat
+const CHAT_BUG_OFFER_DISMISS_BACKOFF_MS = 15 * 60 * 1000; // 15m channel backoff after someone clicks 'Not a bug'
+const CHAT_BUG_OFFER_AUTO_DELETE_MS = 150 * 1000; // auto-delete untouched #general bug offer after 2.5m
 const DEFAULT_FAQ_COOLDOWN_SEC = 600; // 10 min cooldown per FAQ per channel (anti-flood)
 const DEFAULT_FAQ_CHANNEL_COOLDOWN_SEC = 120; // 2 min global FAQ cooldown per channel so 2 FAQs never stack
 
@@ -432,6 +434,7 @@ const pendingSkillEdits = new Map(); // nonce -> { section, guildId, userId, exp
 const pendingSummaryRefreshTimers = new Map(); // threadId -> { timer, forcePass }
 const chatBugOfferUserCd = new Map(); // userId -> lastMs
 const chatBugOfferChannelCd = new Map(); // channelId -> lastMs
+const pendingChatBugOffers = new Map(); // offerMsgId -> timeoutHandle (auto-cleans ignored #general prompts)
 const chatReportInFlight = new Set(); // channelId:msgId currently creating a forum report (blocks double-tap duplicates!)
 const chatReportCompleted = new Map(); // channelId:msgId -> { threadId, atMs }
 const pendingChatReportModals = new Map(); // nonce -> { channelId, msgId, origAuthorId, offerMsgId, expiresAtMs }
@@ -5016,16 +5019,34 @@ const NL_COMMAND_SYSTEM_PROMPT = [
 
 const GENERAL_CHAT_AI_PROMPT = [
   `You are a fast, semantic message classifier for normal Discord chat channels (like #general) on the ${PROJECT_NAME} support server.`,
-  'You receive a user message (possibly in English, Hinglish, or any other language) and the list of active server FAQs.',
+  'You receive the recent chat context, the latest user message (in English, Hinglish, or any language), and the list of active server FAQs.',
   '',
   'Decide ONE exact `chat_intent`:',
   '- "faq": The user is genuinely asking a question (or confused about something) that is DIRECTLY answered by one of the listed ACTIVE FAQs — even if phrased completely differently! Set `matched_faq_id` to the exact FAQ id.',
   '  - IMPORTANT: If the user is reporting a live recurring app bug (e.g. "keeps logging me out after 5 seconds", "crashes every time I skip"), choose "bug_report" instead of a generic FAQ.',
-  `- "bug_report": The user is describing an actual software bug, crash, freeze, or broken feature in ${PROJECT_NAME} that belongs in #bug-reports (NOT just casual chat or an FAQ question).`,
-  '- "none": Normal conversation, opinions, jokes, greetings, replying to someone else casually, or unrelated chat. Be conservative: when in doubt, return "none" so the bot never interrupts normal chat!',
+  `- "bug_report": ONLY when the user is actively reporting a NEW, concrete software bug, crash, freeze, or broken feature they are experiencing in ${PROJECT_NAME} that needs a #bug-reports thread.`,
+  '- "none": Normal conversation, opinions, jokes, greetings, replying casually about delayed releases or ALREADY-KNOWN bugs (e.g. "stuck on v13 until they fix the login issue", "lots of bugs right now", "waiting for a fix", "hope next update fixes it"), or unrelated chat. Be very conservative: when in doubt, ALWAYS return "none" so the bot never interrupts normal chat!',
   '',
   'Set `confidence` to "high" ONLY when unmistakably clear; otherwise "medium" or "low".',
   'Respond with ONLY valid JSON with keys: chat_intent, matched_faq_id, confidence, reason',
+].join('\n');
+
+const CHAT_BUG_VERIFY_AI_PROMPT = [
+  `You are a strict Stage-2 double-verification guard for ${PROJECT_NAME} before the bot is allowed to interrupt a casual Discord chat channel (like #general) with a "Turn into Bug Report" card.`,
+  'You receive: (1) the recent #general conversation context, (2) the candidate user message, and (3) the LIVE catalog of open #bug-reports threads and open GitHub issues.',
+  '',
+  'Your job is to PREVENT annoying false positives ("shush bot, there is already an issue") by checking TWO things:',
+  '1. GENUINE NEW BUG REPORT CHECK:',
+  '   - Return `should_offer: false` and `verdict: "casual_chat"` if the user is casually discussing known bugs, reacting to someone else talking about bugs/releases, venting briefly ("stuck on v13 until they fix the login issue", "waiting for devs to fix", "too many bugs right now"), joking, or NOT actually trying to file a bug report.',
+  '   - Return `should_offer: false` and `verdict: "too_vague"` if the message is too short/vague to be an actionable bug report without media or error details.',
+  '2. ALREADY-TRACKED DUPLICATE CHECK (semantic, ignore phrasing differences!):',
+  '   - Compare the mentioned problem against ALL OPEN DISCORD THREADS and ALL OPEN GITHUB ISSUES.',
+  '   - If an open Discord thread OR open GitHub issue ALREADY tracks this same problem, return `should_offer: false`, `verdict: "already_tracked"`, and set `existing_thread_id` (exact numeric ID) and/or `existing_github_issue` (exact `owner/repo#123` key).',
+  '3. APPROVE OFFER ONLY IF BOTH CHECKS PASS:',
+  '   - Return `should_offer: true`, `verdict: "send_offer"`, and `confidence: "high"` ONLY when the user is clearly reporting a genuine, actionable NEW bug they are experiencing right now AND no open thread/GitHub issue already tracks it.',
+  '',
+  'When in doubt, ALWAYS return `should_offer: false` so the bot stays silent in #general.',
+  'Respond with ONLY valid JSON with keys: should_offer, verdict, existing_thread_id, existing_github_issue, confidence, reason',
 ].join('\n');
 
 const THREAD_MSG_AI_PROMPT = [
@@ -5574,6 +5595,7 @@ function inferSkillScopeFromPrompt(sysPrompt) {
   if (
     sysPrompt === GENERAL_QA_SYSTEM_PROMPT ||
     sysPrompt === GENERAL_CHAT_AI_PROMPT ||
+    sysPrompt === CHAT_BUG_VERIFY_AI_PROMPT ||
     sysPrompt === THREAD_MSG_AI_PROMPT ||
     sysPrompt === MENTION_LANE_AI_PROMPT ||
     sysPrompt === DUP_VERIFY_SYSTEM_PROMPT ||
@@ -5897,6 +5919,9 @@ const KNOWN_JSON_KEYS = [
   'matched_quick_fix_id',
   'chat_intent',
   'matched_faq_id',
+  'should_offer',
+  'existing_thread_id',
+  'existing_github_issue',
   'thread_msg_intent',
   'qa_lane',
 ];
@@ -7768,6 +7793,167 @@ function dbGetFaqById(guildId, faqId) {
   return { ...row, match_groups: safeJsonParse(row.match_groups_json, []) };
 }
 
+const CHAT_BUG_CASUAL_META_PATTERNS = [
+  /\b(until|till|til)\s+(they|it|devs?|he|she|we|u|you)\s+(fix|patch|update|solve|release|sort)\b/i,
+  /\b(waiting|hope|hoping|staying|sticking|stuck|suck)\s+(on\s+v?\d[\w.-]*\s+)?(for\s+)?(a\s+|the\s+|them\s+to\s+|until\s+they\s+)?(fix|patch|update|new\s+version)\b/i,
+  /\b(already|known)\s+(is\s+|has\s+)?(an?\s+)?(bug|issue|problem|thread|reported|tracked)\b/i,
+  /\b(lot|lots|bunch|tons|too\s+many)\s+of\s+(bugs|issues)\b/i,
+  /\b(when\s+will\s+(they|devs?)\s+fix|hope\s+(they|it|next\s+\w+)\s+fix|fixed\s+in\s+(the\s+)?next|no\s+new\s+version\s+until|buggy\s+broken\s+version)\b/i,
+];
+const CHAT_BUG_STACK_TRACE_RE = /(Error:|Exception:|TypeError|ReferenceError|NullPointer|Unhandled|at\s+\S+\s*\(.+:\d+:\d+\)|\b(401|403|404|500|502|503)\b)/i;
+const CHAT_EXPLICIT_HELP_QUESTION_RE = /(\?|\b(anyone\s+else|any\s+fix|how\s+do\s+i\s+fix|how\s+to\s+fix|is\s+this\s+(a\s+bug|known|reported)|already\s+reported|pls\s+help|please\s+help)\b)/i;
+
+function isCasualBugMetaChatter(text) {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  return CHAT_BUG_CASUAL_META_PATTERNS.some((re) => re.test(s));
+}
+
+function isChatMessageEligibleForBugOffer(rawText, hasMedia = false) {
+  const text = String(rawText || '').trim();
+  const stripped = text.replace(/https?:\/\/\S+|<a?:\w+:\d+>|<@!?\d+>|<#\d+>/g, '').trim();
+  const hasStackTrace = CHAT_BUG_STACK_TRACE_RE.test(text);
+  if (!hasMedia && !hasStackTrace) {
+    if (stripped.length < 22) return false;
+    if (isCasualBugMetaChatter(text) && !CHAT_EXPLICIT_HELP_QUESTION_RE.test(text)) return false;
+  }
+  return true;
+}
+
+function scheduleChatBugOfferAutoDelete(sentMsg) {
+  if (!sentMsg || !sentMsg.id) return;
+  clearPendingChatBugOffer(sentMsg.id);
+  const timer = setTimeout(async () => {
+    pendingChatBugOffers.delete(sentMsg.id);
+    await sentMsg.delete().catch(() => {});
+  }, CHAT_BUG_OFFER_AUTO_DELETE_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  pendingChatBugOffers.set(sentMsg.id, timer);
+}
+
+function clearPendingChatBugOffer(msgId) {
+  if (!msgId) return;
+  const timer = pendingChatBugOffers.get(String(msgId));
+  if (timer) {
+    clearTimeout(timer);
+    pendingChatBugOffers.delete(String(msgId));
+  }
+}
+
+async function getRecentGeneralChatContext(message, limit = 5) {
+  if (!message || !message.channel || !message.channel.messages) return '';
+  const lines = [];
+  const seen = new Set([message.id]);
+  try {
+    // Include the replied-to message explicitly if the user is replying to someone
+    if (message.reference?.messageId) {
+      const refId = message.reference.messageId;
+      const refMsg =
+        message.channel.messages.cache.get(refId) ||
+        (await message.channel.messages.fetch(refId).catch(() => null));
+      if (refMsg && !refMsg.system) {
+        seen.add(refMsg.id);
+        const who = refMsg.member?.displayName || refMsg.author?.username || 'user';
+        const body = truncate(String(refMsg.cleanContent || '').replace(/\s+/g, ' ').trim(), 180);
+        if (body) lines.push(`[Replied-to message] ${who}: ${body}`);
+      }
+    }
+
+    const prevCol = await message.channel.messages.fetch({ before: message.id, limit }).catch(() => null);
+    if (prevCol && prevCol.size > 0) {
+      const ordered = [...prevCol.values()]
+        .filter((m) => !seen.has(m.id) && !m.system && !m.author?.bot)
+        .sort((a, b) => (a.createdTimestamp || 0) - (b.createdTimestamp || 0))
+        .slice(-limit);
+      for (const m of ordered) {
+        const who = m.member?.displayName || m.author?.username || 'user';
+        const body = truncate(String(m.cleanContent || '').replace(/\s+/g, ' ').trim(), 180);
+        if (body) lines.push(`${who}: ${body}`);
+      }
+    }
+  } catch (_) {}
+  return lines.join('\n');
+}
+
+async function verifyChatBugOfferWithAi(guildId, rawText, hasMedia = false, recentContext = '', opts = {}) {
+  const deny = (verdict = 'casual_chat', reason = '', provider = null) => ({
+    shouldOffer: false,
+    verdict,
+    existingThreadId: '',
+    existingGithubIssue: '',
+    existingIssueObj: null,
+    existingThreadRow: null,
+    confidence: 'low',
+    reason,
+    provider,
+  });
+
+  if (!db || !guildId) return deny('casual_chat', 'DB unavailable');
+  if (!runtime.ai && runtime.codingEndpoints.length === 0) return deny('casual_chat', 'No AI provider');
+  if (!opts.bypassBudget && !hasBackgroundBudget()) return deny('casual_chat', 'Background budget paused');
+
+  const text = String(rawText || '').trim();
+  const fullContextForApp = `${recentContext}\n${text}`;
+  const rawDetectedApp = detectMentionedApp(fullContextForApp);
+  const detectedApp = rawDetectedApp !== 'unknown' ? rawDetectedApp : inferSingleTrackedApp();
+  const allowedGhRepos = detectedApp === 'unknown' ? [...runtime.githubRepos] : getAllowedReposForApp(detectedApp);
+
+  const cat = buildOpenCatalogForAi(guildId, null, detectedApp === 'unknown' ? 'both' : detectedApp, allowedGhRepos, true);
+
+  const prompt =
+    `Has Attached Media/Screenshot: ${hasMedia ? 'yes' : 'no'}\n` +
+    `Detected App: ${detectedApp}\n\n` +
+    (recentContext ? `RECENT #GENERAL CONVERSATION CONTEXT (read carefully before deciding!):\n${truncate(recentContext, 900)}\n\n` : '') +
+    `CANDIDATE USER MESSAGE:\n"${truncate(text, 480)}"\n\n` +
+    `ALL OPEN #BUG-REPORTS THREADS:\n${cat.threadCatalogText}\n\n` +
+    `ALL OPEN GITHUB ISSUES:\n${cat.ghCatalogText}\n\n` +
+    'Double-verify whether we should interrupt #general with a "Turn into Bug Report" card. Return ONLY the JSON object.';
+
+  try {
+    const res = await analyzeWithFallback(CHAT_BUG_VERIFY_AI_PROMPT, prompt, prompt, [], null, true, 'fast');
+    const data = parseSummary(res.text);
+
+    const shouldOfferRaw = data && (data.should_offer === true || String(data.should_offer).trim().toLowerCase() === 'true');
+    const rawVerdict = String(data?.verdict || '').trim().toLowerCase();
+    const verdict = ['send_offer', 'already_tracked', 'casual_chat', 'too_vague'].includes(rawVerdict)
+      ? rawVerdict
+      : shouldOfferRaw
+        ? 'send_offer'
+        : 'casual_chat';
+    const confidence = ['high', 'medium', 'low'].includes(String(data?.confidence || '').trim().toLowerCase())
+      ? String(data.confidence).trim().toLowerCase()
+      : 'low';
+    const reason = String(data?.reason || '').trim();
+
+    const rawThreadId =
+      data?.existing_thread_id && /^\d{15,22}$/.test(String(data.existing_thread_id).trim())
+        ? String(data.existing_thread_id).trim()
+        : '';
+    const existingThreadRow = rawThreadId ? dbGetThread(rawThreadId) : null;
+    const validThreadRow = existingThreadRow && !existingThreadRow.is_excluded && !existingThreadRow.pinned ? existingThreadRow : null;
+
+    const rawGhKey = String(data?.existing_github_issue || '').trim();
+    const ghObj = rawGhKey ? dbGetGithubIssueByKey(rawGhKey) : null;
+    const validGhObj = ghObj && ghObj.state === 'open' ? ghObj : null;
+
+    const approved = Boolean(shouldOfferRaw && verdict === 'send_offer' && confidence === 'high' && !validThreadRow && !validGhObj);
+    return {
+      shouldOffer: approved,
+      verdict: validThreadRow || validGhObj ? 'already_tracked' : verdict,
+      existingThreadId: validThreadRow ? validThreadRow.thread_id : '',
+      existingGithubIssue: validGhObj ? validGhObj.issue_key : '',
+      existingIssueObj: validGhObj,
+      existingThreadRow: validThreadRow,
+      confidence,
+      reason,
+      provider: res.provider,
+    };
+  } catch (e) {
+    console.warn(new Date().toISOString(), `[CHAT BUG VERIFY WARN] Fail-closed (skipping offer): ${e.message}`);
+    return deny('casual_chat', `Verification failed: ${e.message}`);
+  }
+}
+
 async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opts = {}) {
   const empty = { intent: 'none', faq: null, confidence: 'low', reason: '', provider: null };
   if (!db || !guildId) return empty;
@@ -7790,12 +7976,15 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
     : '(none)';
 
   const canFaq = opts.allowFaq !== false && runtime.autoFaqEnabled && activeFaqs.length > 0;
-  const canBug = opts.allowBug !== false && runtime.chatBugOfferEnabled;
+  const bugEligible = isChatMessageEligibleForBugOffer(text, hasMedia);
+  const canBug = opts.allowBug !== false && runtime.chatBugOfferEnabled && bugEligible;
   if (!canFaq && !canBug) return empty;
 
+  const recentContext = String(opts.recentContext || '').trim();
   const prompt =
     `Allowed Intents: ${[canFaq ? 'faq' : null, canBug ? 'bug_report' : null, 'none'].filter(Boolean).join(', ')}\n` +
     `Has Attached Media/Screenshot: ${hasMedia ? 'yes' : 'no'}\n\n` +
+    (recentContext ? `RECENT CHANNEL CONTEXT:\n${truncate(recentContext, 800)}\n\n` : '') +
     `ACTIVE SERVER FAQS:\n${faqCatalog}\n\n` +
     `USER MESSAGE:\n"${truncate(text, 480)}"\n\n` +
     'Return ONLY the JSON object.';
@@ -7850,10 +8039,11 @@ async function evaluateGeneralChatMessageWithAi(message) {
   const faqReady = runtime.autoFaqEnabled && now - (faqChannelLastTrigger.get(chId) || 0) >= globalFaqCdMs;
   const bugOfferReady =
     runtime.chatBugOfferEnabled &&
+    isChatMessageEligibleForBugOffer(text, hasMedia) &&
     now - (chatBugOfferUserCd.get(userId) || 0) >= CHAT_BUG_OFFER_USER_CD_MS &&
     now - (chatBugOfferChannelCd.get(chId) || 0) >= CHAT_BUG_OFFER_CH_CD_MS;
 
-  // Skip AI call completely if all eligible actions are currently on cooldown (0 tokens!)
+  // Skip AI call completely if all eligible actions are on cooldown or filtered out (0 tokens!)
   if (!faqReady && !bugOfferReady) return false;
 
   // Busy-channel burst guard: evaluate at most 1 general-chat message every 6s per channel to protect fast-AI RPM
@@ -7861,9 +8051,13 @@ async function evaluateGeneralChatMessageWithAi(message) {
   if (now - lastAiBurstMs < 6000) return false;
   generalChatAiBurstCd.set(chId, now);
 
+  // Pull the last 5 messages (+ replied-to message) so AI sees the real conversation context!
+  const recentContext = await getRecentGeneralChatContext(message, 5);
+
   const res = await classifyGeneralChatWithAi(message.guildId, text, hasMedia, {
     allowFaq: faqReady,
     allowBug: bugOfferReady,
+    recentContext,
   });
 
   if (res.confidence !== 'high' || res.intent === 'none') return false;
@@ -7921,6 +8115,51 @@ async function evaluateGeneralChatMessageWithAi(message) {
   }
 
   if (res.intent === 'bug_report' && bugOfferReady) {
+    // Stage-2 AI Double-Verification Gate: checks full conversation context + open #bug-reports & GitHub issues BEFORE replying!
+    const verify = await verifyChatBugOfferWithAi(message.guildId, text, hasMedia, recentContext);
+
+    if (!verify.shouldOffer) {
+      log(
+        `[CHAT BUG VERIFY SKIP] Blocked #${message.channel.name} offer for ${message.author.username} via ${verify.provider || 'guard'}: verdict=${verify.verdict} (${verify.confidence})` +
+          (verify.existingThreadId ? ` thread=${verify.existingThreadId}` : '') +
+          (verify.existingGithubIssue ? ` gh=${verify.existingGithubIssue}` : '') +
+          (verify.reason ? ` — ${truncate(verify.reason, 140)}` : '')
+      );
+
+      // If it's already tracked AND the user explicitly asked a help question, point them to the existing issue quietly (no duplicate card!)
+      if (
+        verify.verdict === 'already_tracked' &&
+        verify.confidence === 'high' &&
+        CHAT_EXPLICIT_HELP_QUESTION_RE.test(text) &&
+        (verify.existingThreadRow || verify.existingIssueObj)
+      ) {
+        chatBugOfferUserCd.set(userId, now);
+        chatBugOfferChannelCd.set(chId, now);
+
+        const linkText = verify.existingThreadRow
+          ? `<#${verify.existingThreadRow.thread_id}> (**${truncate(verify.existingThreadRow.title, 80)}**)`
+          : `[${verify.existingIssueObj.issue_key} — ${truncate(verify.existingIssueObj.title, 80)}](<${verify.existingIssueObj.html_url}>)`;
+        const dismissRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`chat_report:dismiss:${chId}:${message.id}:${userId}`)
+            .setLabel('Dismiss')
+            .setStyle(ButtonStyle.Secondary)
+            .setEmoji('✖️')
+        );
+        const sentRef = await message
+          .reply({
+            content: `🔎 This looks like an already tracked issue: ${linkText} — you can follow updates there!\n-# Auto-hides in 2m if unused`,
+            components: [dismissRow],
+            flags: MessageFlags.SuppressNotifications,
+            allowedMentions: { repliedUser: false, parse: [] },
+          })
+          .catch(() => null);
+        if (sentRef) scheduleChatBugOfferAutoDelete(sentRef);
+        return Boolean(sentRef);
+      }
+      return false;
+    }
+
     chatBugOfferUserCd.set(userId, now);
     chatBugOfferChannelCd.set(chId, now);
 
@@ -7937,16 +8176,22 @@ async function evaluateGeneralChatMessageWithAi(message) {
         .setEmoji('✖️')
     );
 
-    await message
+    const sentOffer = await message
       .reply({
-        content: `🐛 Looks like a bug report! Tap below and I'll bundle your messages & screenshots into **#bug-reports** for you automatically — no tags or forms needed.`,
+        content:
+          `🐛 Looks like a new bug report! Tap below and I'll bundle your messages & screenshots into **#bug-reports** for you automatically — no tags or forms needed.\n` +
+          `-# Auto-hides in 2m if unused`,
         components: [row],
         flags: MessageFlags.SuppressNotifications,
         allowedMentions: { repliedUser: false },
       })
-      .catch(() => {});
-    log(`[CHAT BUG OFFER AI] Offered 1-tap bug report in #${message.channel.name} for ${message.author.username} via ${res.provider}`);
-    return true;
+      .catch(() => null);
+    if (sentOffer) scheduleChatBugOfferAutoDelete(sentOffer);
+    log(
+      `[CHAT BUG OFFER AI] Double-verified & offered 1-tap bug report in #${message.channel.name} for ${message.author.username} ` +
+        `(stage1=${res.provider}, stage2=${verify.provider})`
+    );
+    return Boolean(sentOffer);
   }
 
   return false;
@@ -8079,10 +8324,17 @@ async function handleFaqCommand(interaction) {
       );
     }
     if (res.intent === 'bug_report') {
+      const verify = await verifyChatBugOfferWithAi(interaction.guildId, sample, false, '', { bypassBudget: true });
+      const trackedRef = verify.existingThreadRow
+        ? `<#${verify.existingThreadRow.thread_id}> (${truncate(verify.existingThreadRow.title, 70)})`
+        : verify.existingIssueObj
+          ? `${verify.existingIssueObj.issue_key} (${truncate(verify.existingIssueObj.title, 70)})`
+          : '';
       return interaction.editReply(
-        `🐛 **AI Classified as Chat Bug Report** — confidence: **\`${res.confidence}\`** *(via \`${res.provider || 'AI'}\`)*\n` +
-          (res.reason ? `• **Why:** ${truncate(res.reason, 220)}\n` : '') +
-          `-# Would offer the 1-tap **Turn into Bug Report** button (when \`chat_bug_offer\` is ON) instead of an FAQ.`
+        `${verify.shouldOffer ? '🐛 **Double-Verified Chat Bug Report (Would Send Offer)**' : '🛡️ **Stage-2 Double-Verify Blocked Offer (Would Stay Silent)**'}\n` +
+          `• **Stage 1 (Classifier):** \`bug_report\` (\`${res.confidence}\` via \`${res.provider || 'AI'}\`)${res.reason ? ` — ${truncate(res.reason, 160)}` : ''}\n` +
+          `• **Stage 2 (Double-Verify):** \`${verify.verdict}\` (\`${verify.confidence}\` via \`${verify.provider || 'guard'}\`)${verify.reason ? ` — ${truncate(verify.reason, 180)}` : ''}` +
+          (trackedRef ? `\n• **Matched Existing Issue:** ${trackedRef}` : '')
       );
     }
     return interaction.editReply(
@@ -8922,7 +9174,13 @@ async function handleChatReportButton(interaction) {
     });
   }
 
+  clearPendingChatBugOffer(interaction.message?.id);
+
   if (action === 'dismiss') {
+    // Apply a 15-minute backoff in this channel after a false positive dismissal
+    if (channelId) {
+      chatBugOfferChannelCd.set(channelId, Date.now() + Math.max(0, CHAT_BUG_OFFER_DISMISS_BACKOFF_MS - CHAT_BUG_OFFER_CH_CD_MS));
+    }
     await interaction.deferUpdate().catch(() => {});
     await interaction.message.delete().catch(async () => {
       await interaction.editReply({ content: '*(Dismissed)*', components: [] }).catch(() => {});
@@ -8980,7 +9238,7 @@ async function handleChatReportButton(interaction) {
       const appInput = new TextInputBuilder()
         .setCustomId('bug_app')
         .setLabel('Which App & Variant?')
-        .setPlaceholder('e.g. e.g. App Name / Version / Platform')
+        .setPlaceholder('e.g. App Name / Version / Platform')
         .setStyle(TextInputStyle.Short)
         .setMaxLength(80)
         .setRequired(true);
@@ -9132,7 +9390,8 @@ async function handleChatReportModalSubmit(interaction) {
 
     chatReportCompleted.set(lockKey, { threadId: res.thread.id, atMs: Date.now() });
 
-    // Update the original #general prompt message cleanly so the button disappears
+    // Cancel any auto-delete timer and update the original #general prompt cleanly
+    if (offerMsgId) clearPendingChatBugOffer(offerMsgId);
     if (ch && ch.isTextBased() && offerMsgId) {
       const offerMsg = await ch.messages.fetch(offerMsgId).catch(() => null);
       if (offerMsg && client.user && offerMsg.author.id === client.user.id) {
@@ -14243,7 +14502,7 @@ function buildStatusEmbed(guild, tab = 'all') {
       `• **Secret & Token Leak Auto-Scanner:** ${formatOnOff(runtime.secretScannerEnabled, 'auto-delete + DM rotate alert')}`,
       `• **GitHub Permalink Code Previews:** ${formatOnOff(runtime.permalinkPreviewEnabled, '#L14-L32 syntax snippets')}`,
       `• **Auto-FAQ Responder (#general AI):** ${formatOnOff(runtime.autoFaqEnabled, `${activeFaqs.length}/${allFaqs.length} active • ${runtime.faqChannelCooldownSec}s ch / ${Math.round(runtime.faqDefaultCooldownSec / 60)}m faq cd`)}`,
-      `• **1-Tap Chat Bug Report Offer (#general AI):** ${formatOnOff(runtime.chatBugOfferEnabled, '6s burst guard')}`,
+      `• **1-Tap Chat Bug Report Offer (#general AI):** ${formatOnOff(runtime.chatBugOfferEnabled, '2-stage AI verified + open-issue check')}`,
       `• **Auto Quick-Fix Suggestions (AI):** ${formatOnOff(runtime.quickFixEnabled, `${activeQfs.length}/${allQfs.length} library fixes`)}`,
       `• **Auto-Pin Quick-Fix Cards:** ${formatOnOff(runtime.quickFixAutoPin)}`,
       `• **Sticky Poll Bar (Me-too / Notify / Alert):** ${formatOnOff(runtime.stickyPollEnabled, `${runtime.stickyQuietSec}s quiet, ${runtime.stickyMinMessages}+ msgs, ${runtime.stickyCooldownSec}s cd, dev alert @ ${runtime.devVoteThreshold}+`)}`,
