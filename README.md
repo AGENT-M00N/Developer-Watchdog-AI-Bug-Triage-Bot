@@ -156,54 +156,55 @@ Automatically detects and deletes exposed Discord, GitHub, AI, AWS, and PEM cred
 ## Command & Action Reference
 
 <details>
-<summary><strong>📜 All 28 Slash Commands & 5 Right-Click Message Apps (Click to Expand)</strong></summary>
+<summary><strong>📜 All 32 Slash Commands & 5 Right-Click Message Apps (Click to Expand)</strong></summary>
 
 ### Bug Triage & Dev Analysis
 | Command | Permission | Description |
 | :--- | :--- | :--- |
-| `/bugsummary [repo]` | Staff | Full code-verified bug triage with local repo files + fix snippet |
-| `/suggestionsummary [repo]` | Staff | Feature implementation plan, target files, and starter code |
-| `/verifybug [repo]` | Staff | Verify if a bug is `FIXED_IN_CODE`, `FIXED_UNRELEASED`, or `STILL_PRESENT` |
-| `/auditbugs [limit]` | Staff | Batch-verify 1–8 open forum bugs against live code & releases |
-| `/codeaudit [query]` | Staff | On-demand senior-dev bug hunt across synced repo files |
-| `/assist start\|stop\|status\|mode` | Staff / Admin | Dev-style bug intake assistant (`auto`, `manual`, or `off`) |
-| `/poll preset\|disable\|enable\|voters\|status\|settings` | Staff / Admin | Manage sticky poll bars, button presets, anti-spam timers & voters |
-| `/claim take\|release\|list` | Staff | Claim dev ownership of a thread, release it, or list active claims |
-| `/report description [screenshot] [app] [type]` | Everyone | 1-step bug/suggestion submission with auto-title, tags & watcher signup |
-| `/merge original [duplicate] [lock_duplicate]` | Staff | Merge duplicate threads (migrating details, media, votes & watchers) |
-| `/snooze set\|off\|list` | Staff | Temporarily pause all automated bot replies in a thread or channel |
+| `/bugsummary` | Staff | Full code-verified bug triage with local repo files + fix snippet (`[repo]`) |
+| `/suggestionsummary` | Staff | Feature implementation plan, target files, and starter code (`[repo]`) |
+| `/verifybug` | Staff | Verify if a bug is `FIXED_IN_CODE`, `FIXED_UNRELEASED`, or `STILL_PRESENT` (`[repo]`) |
+| `/auditbugs` | Staff | Batch-verify 1–8 open forum bugs against live code & releases (`[limit]`) |
+| `/codeaudit` | Staff | On-demand senior-dev bug hunt across synced repo files (`[query]`) |
+| `/assist` | Staff / Admin | Dev-style bug intake assistant (`start`, `stop`, `status`, `mode`) |
+| `/poll` | Staff / Admin | Manage sticky poll bars, presets, anti-spam timers & voters (`preset`, `disable`, `enable`, `voters`, `status`, `settings`) |
+| `/claim` | Staff | Claim dev ownership of a thread, release it, or list active claims (`take`, `release`, `list`) |
+| `/report` | Everyone | 1-step bug/suggestion submission with auto-title, tags & watcher signup (`description`, `[screenshot]`, `[app]`, `[type]`) |
+| `/merge` | Staff | Merge duplicate threads, migrating details, media, votes & watchers (`original`, `[duplicate]`, `[lock_duplicate]`) |
+| `/snooze` | Staff | Temporarily pause all automated bot replies in a thread or channel (`set`, `off`, `list`) |
 
 ### GitHub, Issues, Ranking & Reports
 | Command | Permission | Description |
 | :--- | :--- | :--- |
-| `/issues list\|link\|unlink` | Staff | Search open GitHub issues or link/unlink threads for live mirroring |
-| `/createissue [repo] [title] [include_transcript]` | Staff | Draft & publish a privacy-sanitized GitHub issue with confirmation |
-| `/changelog [repo] [since_days] [target_channel] [use_ai]` | Staff | Draft, edit & publish a grouped release changelog from GitHub commits |
-| `/topbugs [app] [limit] [public]` | Staff | Zero-AI ranking of open bugs by `Me too` votes, priority & age |
-| `/digest [days] [public]` | Staff | Zero-AI staff digest (backlog, velocity, stale bugs & contributors) |
+| `/issues` | Staff | Search open GitHub issues or link/unlink threads for live mirroring (`list`, `link`, `unlink`) |
+| `/createissue` | Staff | Draft & publish a privacy-sanitized GitHub issue with confirmation (`[repo]`, `[title]`, `[include_transcript]`) |
+| `/changelog` | Staff | Draft, edit & publish a grouped release changelog from GitHub commits (`[repo]`, `[since_days]`, `[target_channel]`, `[use_ai]`) |
+| `/topbugs` | Staff | Zero-AI ranking of open bugs by `Me too` votes, priority & age (`[app]`, `[limit]`, `[public]`) |
+| `/digest` | Staff | Zero-AI staff digest: backlog, velocity, stale bugs & contributors (`[days]`, `[public]`) |
 | `/syncrepos` | Staff | Refresh local code cache, commits, issues, releases, CI & forum DB |
 
 ### Playbook, FAQs, Memory & Team
 | Command | Permission | Description |
 | :--- | :--- | :--- |
-| `/faq list\|post\|add\|edit\|toggle\|remove\|test\|settings\|reset` | Staff / Admin | Manage anti-flood Auto-FAQ entries and dry-run test messages |
-| `/quickfix list\|post\|add\|edit\|toggle\|remove\|settings\|reset` | Staff / Admin | Manage & pin reusable Quick-Fix workaround cards |
-| `/skills enable\|disable\|status\|view\|edit\|append\|upload\|history\|rollback\|reset` | Staff / Admin | Control, live-edit, upload & roll back `skills.md` |
-| `/memory add\|list\|remove` | Staff | Teach & manage persistent staff knowledge notes |
-| `/team link\|unlink\|list\|activity` | Staff | Link Discord staff ↔ GitHub usernames & view recent team activity |
-| `/logs [category] [limit]` | Staff | Inspect SQLite audit logs (`tags`, `commits`, `team`, `config`, `summary`, `error`) |
+| `/faq` | Staff / Admin | Manage anti-flood Auto-FAQ entries & dry-run tests (`list`, `post`, `add`, `edit`, `toggle`, `remove`, `test`, `settings`, `reset`) |
+| `/quickfix` | Staff / Admin | Manage & pin reusable Quick-Fix workaround cards (`list`, `post`, `add`, `edit`, `toggle`, `remove`, `settings`, `reset`) |
+| `/skills` | Staff / Admin | Control, live-edit, upload & roll back `skills.md` (`enable`, `disable`, `status`, `view`, `edit`, `append`, `upload`, `history`, `rollback`, `reset`) |
+| `/memory` | Staff | Teach & manage persistent staff knowledge notes (`add`, `list`, `remove`) |
+| `/team` | Staff | Link Discord staff ↔ GitHub usernames & view recent team activity (`link`, `unlink`, `list`, `activity`) |
+| `/logs` | Staff | Inspect SQLite audit logs (`[category]`, `[limit]`) |
 
 ### Admin, Config, Security & Health
 | Command | Permission | Description |
 | :--- | :--- | :--- |
-| `/config ...` | Admin / Staff | Live-manage encrypted API keys, custom providers, models, repos, tags, channels, toggles (`/config dev-tools`, `/config nl-commands`, `/config auto-merge`) & `/config doctor` |
-| `/forums exclude\|include\|set\|unset\|list` | Admin / Staff | Exclude/include channels or configure forum app, type, importance & notes |
-| `/selfedit edit\|apply\|rollback\|history\|setup\|status` | Owner Only | Owner-locked AI/manual patching, `.diff` preview, GitHub push & rollback |
-| `/backup [include_salt] [post_to_log]` | Admin | Export a verified WAL-safe SQLite snapshot (+ salt & `skills.md`) |
-| `/quota [refresh]` | Staff | Live API rate-limit headroom, daily usage & cooldown status |
-| `/status [section] [public]` | Staff | Interactive ON/OFF dashboard of every feature, command, AI & library |
-| `/cancel [all]` | Staff | Immediately abort running summaries, audits, or `@mention` Q&As |
-| `/ping` & `/help [command] [public]` | Everyone | Bot latency/health check & interactive command directory |
+| `/config` | Admin / Staff | Live-manage encrypted API keys, custom providers, models, repos, tags, channels, toggles (`dev-tools`, `nl-commands`, `auto-merge`) & `doctor` |
+| `/forums` | Admin / Staff | Exclude/include channels or configure forum app, type, importance & notes (`exclude`, `include`, `set`, `unset`, `list`) |
+| `/selfedit` | Owner Only | Owner-locked AI/manual patching, `.diff` preview, GitHub push & rollback (`edit`, `apply`, `rollback`, `history`, `setup`, `status`) |
+| `/backup` | Admin | Export a verified WAL-safe SQLite snapshot (+ salt & `skills.md`) (`[include_salt]`, `[post_to_log]`) |
+| `/quota` | Staff | Live API rate-limit headroom, daily usage & cooldown status (`[refresh]`) |
+| `/status` | Staff | Interactive ON/OFF dashboard of every feature, command, AI & library (`[section]`, `[public]`) |
+| `/cancel` | Staff | Immediately abort running summaries, audits, or `@mention` Q&As (`[all]`) |
+| `/ping` | Everyone | Bot latency, active AI chain, RAM & SQLite health check |
+| `/help` | Everyone | Interactive command directory & per-command guide (`[command]`, `[public]`) |
 
 ### Right-Click Message Apps (Context Menus)
 | Action | Permission | Description |
