@@ -2,7 +2,7 @@
 
 /**
  * DevHelper — Autonomous Developer Watchdog, Code-Verified Triage, Commit Diff & Custom AI Bot
- * Built by AGENT-M00N (Discord: agent_moon) | https://github.com/AGENT-M00N/devhelper-bot
+ * Built by AGENT-M00N (Discord: agent_moon) | https://github.com/AGENT-M00N/Developer-Watchdog-AI-Bug-Triage-Bot
  * Runtime: Node.js v24+ (uses built-in node:sqlite + node:crypto — ZERO extra npm packages!)
  *
  * Slash Commands:
@@ -125,7 +125,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.23.2';
+const BOT_VERSION = '12.25.0';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -363,6 +363,9 @@ const runtime = {
   quickFixAutoPin: true, // automatically pin quick-fix cards at the top of threads for easy access
   nlCommandsEnabled: true, // allow devs/mods to trigger bot actions in natural/native language with confirmation buttons
   secretScannerEnabled: true, // auto-delete leaked API keys, tokens & private keys posted in Discord channels
+  autoDraftGithubIssueEnabled: false, // auto-draft a GitHub issue (with 1-tap staff Confirm) at 3+ votes or 2+ merged dupes
+  discordToGithubCommentsEnabled: false, // opt-in auto-push of staff/OP replies in linked threads to GitHub issues
+  discordToGithubStatusEnabled: false, // opt-in auto-close/reopen linked GitHub issues when Discord thread tags change
   permalinkPreviewEnabled: true, // auto-preview GitHub #L14-L32 code links with syntax highlighting
   botOwnerIds: [], // Discord user IDs allowed to run /selfedit (from BOT_OWNER_ID env or /selfedit setup)
   botOwnerFromEnv: false, // true when BOT_OWNER_ID env var locks owner immutably
@@ -448,6 +451,8 @@ const dupAppealedThreads = new Set(); // threadId already appealed by OP (preven
 const aiDetectedWorkaroundMsgs = new Set(); // msgId flagged by AI as a community helper workaround
 const communityFixPromptCd = new Map(); // threadId -> lastMs (prevents repeat OP fix-confirm prompts)
 const pendingNlActions = new Map(); // actionId -> { guildId, channelId, requesterId, isAdminAction, action, resolved, createdAtMs }
+const pendingGhSyncActions = new Map(); // syncId -> { guildId, threadId, issueKey, action: 'close'|'reopen', stateReason, reason, createdAtMs }
+const pushedDiscordToGhMsgs = new Map(); // discordMsgId -> pushedAtMs (deduplicates Discord->GitHub comment pushes)
 const pendingSelfEdits = new Map(); // editId -> staged GitHub self-edit awaiting owner confirmation
 const opQaUserCooldowns = new Map(); // threadId:userId -> lastMs
 const opQaCapNoticeCd = new Map(); // threadId:userId -> lastMs
@@ -523,7 +528,9 @@ function redactSecrets(input) {
 }
 
 function recordError(context, err) {
-  const message = redactSecrets(err && err.message ? err.message : String(err));
+  const rawMsg = err && err.message ? String(err.message) : String(err);
+  if (isShuttingDown && /database is not open|SQLITE_MISUSE|AbortError/i.test(rawMsg)) return;
+  const message = redactSecrets(rawMsg);
   const stack = redactSecrets(err && err.stack ? String(err.stack).slice(0, 2200) : '');
   const entry = {
     at: new Date().toISOString(),
@@ -635,6 +642,7 @@ function maskKey(raw) {
 // Persistent SQLite Memory Engine (Built-in Node 24 node:sqlite + FTS5)
 // ---------------------------------------------------------------------------
 let db = null;
+let isShuttingDown = false;
 
 function initDatabase() {
   if (!DatabaseSync) {
@@ -1220,6 +1228,9 @@ function reloadRuntimeConfig() {
   runtime.nlCommandsEnabled = dbGetConfig('nl_commands_enabled', 'true') !== 'false';
   runtime.secretScannerEnabled = dbGetConfig('secret_scanner_enabled', 'true') !== 'false';
   runtime.permalinkPreviewEnabled = dbGetConfig('permalink_preview_enabled', 'true') !== 'false';
+  runtime.autoDraftGithubIssueEnabled = dbGetConfig('auto_draft_github_issue_enabled', 'false') === 'true';
+  runtime.discordToGithubCommentsEnabled = dbGetConfig('discord_to_github_comments_enabled', 'false') === 'true';
+  runtime.discordToGithubStatusEnabled = dbGetConfig('discord_to_github_status_enabled', 'false') === 'true';
 
   const envOwnerIds = envClean(process.env.BOT_OWNER_ID)
     .split(',')
@@ -2090,7 +2101,7 @@ function canShowStickyPollOnThread(tagInfo, row = null, forceEnable = false) {
 }
 
 function dbGetThread(threadId) {
-  if (!db) return null;
+  if (!db || isShuttingDown) return null;
   const row = db.prepare('SELECT * FROM threads WHERE thread_id = ?').get(String(threadId));
   if (!row) return null;
   return {
@@ -2114,7 +2125,7 @@ function getRealThreadAuthorId(thread, row = null) {
 }
 
 function dbUpsertThread(data) {
-  if (!db || !data || !data.thread_id) return;
+  if (!db || isShuttingDown || !data || !data.thread_id) return;
   if (isExcludedForumId(data.forum_id)) return;
   const existing = dbGetThread(data.thread_id);
   if (existing && isExcludedForumId(existing.forum_id)) return;
@@ -2506,7 +2517,7 @@ function dbSetCachedAttachment(cacheKey, threadId, filename, kind, extractedText
 
 // Startup catch-up sync: indexes ALL existing active + archived forum threads (recognizes previous bugs without touching their tags!)
 async function syncGuildForumsToDb(guild) {
-  if (!guild || !db) return { indexed: 0, legacy: 0, excluded: 0 };
+  if (!guild || !db || isShuttingDown) return { indexed: 0, legacy: 0, excluded: 0 };
   purgeExcludedForumThreads(guild);
   const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
   const forums = [...guild.channels.cache.values()].filter((ch) => {
@@ -2547,9 +2558,11 @@ async function syncGuildForumsToDb(guild) {
   const CONCURRENCY = 4;
 
   for (let i = 0; i < threadsArr.length; i += CONCURRENCY) {
+    if (isShuttingDown || !db) break;
     const batch = threadsArr.slice(i, i + CONCURRENCY);
     await Promise.all(
       batch.map(async (th) => {
+        if (isShuttingDown || !db) return;
         const tagInfo = getThreadTagInfo(th);
         const existing = dbGetThread(th.id);
         let starterText = existing?.starter_text || '';
@@ -3741,19 +3754,31 @@ function isGithubIssueAllowedForApp(issue, detectedApp) {
   return false;
 }
 
-function buildOpenCatalogForAi(guildId, excludeThreadId, detectedApp, allowedGhRepos, compact = false) {
+function buildOpenCatalogForAi(guildId, excludeThreadId, detectedApp, allowedGhRepos, compact = false, queryText = '') {
   const ghLimit = compact ? 55 : 70;
   const thLimit = compact ? 35 : 45;
   const ghSnippetCap = compact ? 75 : 135;
   const thSnippetCap = compact ? 65 : 115;
+  const cleanQuery = String(queryText || '').trim();
 
-  // 1. ALL open GitHub issues for the allowed repo(s) — ZERO keyword pre-filtering so differently-phrased bugs are NEVER missed!
+  // 1. Hybrid Open GitHub Issues: pin top zero-AI FTS5 matches first (so older open bugs in large repos are never missed),
+  //    then merge with the most recently updated open issues!
   let openGh = [];
   if (Array.isArray(allowedGhRepos) && allowedGhRepos.length > 0) {
     const allowedSet = new Set(allowedGhRepos.map((r) => String(r).toLowerCase()));
-    openGh = dbGetOpenGithubIssues(100)
-      .filter((g) => allowedSet.has(String(g.repo || '').toLowerCase()))
-      .slice(0, ghLimit);
+    const ghMap = new Map();
+    if (cleanQuery.length >= 10) {
+      const ftsGh = dbSearchOpenGithubIssues(cleanQuery, compact ? 14 : 20, allowedGhRepos);
+      for (const g of ftsGh) {
+        if (g && g.issue_key) ghMap.set(g.issue_key, g);
+      }
+    }
+    const recentGh = dbGetOpenGithubIssues(100).filter((g) => allowedSet.has(String(g.repo || '').toLowerCase()));
+    for (const g of recentGh) {
+      if (ghMap.size >= ghLimit) break;
+      if (g && g.issue_key && !ghMap.has(g.issue_key)) ghMap.set(g.issue_key, g);
+    }
+    openGh = [...ghMap.values()].slice(0, ghLimit);
   }
 
   const ghCatalogText = openGh.length
@@ -3768,15 +3793,26 @@ function buildOpenCatalogForAi(guildId, excludeThreadId, detectedApp, allowedGhR
       ? '(skipped — multiple apps tracked and affected app not named yet)'
       : '(none)';
 
-  // 2. ALL recent open Discord threads for the same app — ZERO keyword pre-filtering!
-  const openThreads = dbGetOpenThreads(guildId, 80)
-    .filter((t) => {
-      if (!t || (excludeThreadId && t.thread_id === String(excludeThreadId))) return false;
-      if (!detectedApp || detectedApp === 'unknown' || detectedApp === 'both' || detectedApp === 'auto') return true;
-      const tApp = resolveAppForThread(t.forum_id, `${t.title} ${t.starter_text} ${t.summary_card}`);
-      return tApp === 'unknown' || tApp === 'both' || tApp === detectedApp;
-    })
-    .slice(0, thLimit);
+  // 2. Hybrid Open Discord Threads: pin top zero-AI FTS5 matches first, then fill with most recent open threads!
+  const threadMatchesApp = (t) => {
+    if (!t || (excludeThreadId && t.thread_id === String(excludeThreadId))) return false;
+    if (!detectedApp || detectedApp === 'unknown' || detectedApp === 'both' || detectedApp === 'auto') return true;
+    const tApp = resolveAppForThread(t.forum_id, `${t.title} ${t.starter_text} ${t.summary_card}`);
+    return tApp === 'unknown' || tApp === 'both' || tApp === detectedApp;
+  };
+  const thMap = new Map();
+  if (cleanQuery.length >= 10) {
+    const ftsTh = dbSearchOpenThreads(guildId, cleanQuery, excludeThreadId, compact ? 10 : 14);
+    for (const t of ftsTh) {
+      if (threadMatchesApp(t)) thMap.set(t.thread_id, t);
+    }
+  }
+  const recentTh = dbGetOpenThreads(guildId, 80);
+  for (const t of recentTh) {
+    if (thMap.size >= thLimit) break;
+    if (threadMatchesApp(t) && !thMap.has(t.thread_id)) thMap.set(t.thread_id, t);
+  }
+  const openThreads = [...thMap.values()].slice(0, thLimit);
 
   const threadCatalogText = openThreads.length
     ? openThreads
@@ -4083,6 +4119,336 @@ async function linkThreadToGithubIssue(thread, issue, actorTag = 'staff', opts =
   return { ok: true, issue, pollPosted };
 }
 
+// ---------------------------------------------------------------------------
+// Bidirectional Discord -> GitHub Sync (Opt-In Comment Push & Close/Reopen)
+// ---------------------------------------------------------------------------
+function resolveLinkedOpenOrAnyGithubIssueForThread(threadId) {
+  if (!db || isShuttingDown || !threadId) return null;
+  const row = dbGetThread(threadId);
+  if (!row || !row.duplicate_github_issue) return null;
+  // Never push updates from a merged/locked duplicate thread
+  if (row.merged_into_thread_id) return null;
+  const issue = dbGetGithubIssueByKey(row.duplicate_github_issue);
+  if (!issue || !issue.repo || !issue.number) return null;
+  return { row, issue };
+}
+
+function formatDiscordAuthorForGithub(guildId, message, row) {
+  const authorId = message.author?.id ? String(message.author.id) : '';
+  const member = message.member;
+  const perms = message.channel?.permissionsFor?.(member) || member?.permissions;
+  const isStaff = isStaffMember(perms);
+  const opId = getRealThreadAuthorId(message.channel, row);
+  const isOp = Boolean(opId && authorId === String(opId));
+
+  // If staff member linked their GitHub handle via /team link, credit their GitHub name cleanly (no @ping)
+  if (guildId && authorId) {
+    const links = getTeamLinks(guildId);
+    const matched = links.find((l) => String(l.discord_user_id) === authorId);
+    if (matched && matched.github_username) {
+      return `**${sanitizeForGithubIssue(matched.discord_name)}** (\`${sanitizeForGithubIssue(matched.github_username)}\` • Discord Staff)`;
+    }
+  }
+  if (isStaff) return '**Discord Staff**';
+  if (isOp) return '**Original Reporter (Discord)**';
+  return '**Community Member (Discord)**';
+}
+
+async function pushDiscordMessageToGithubIssue(message, opts = {}) {
+  if (!db || isShuttingDown || !message || !message.channel || !message.channel.isThread()) {
+    return { ok: false, error: 'Message must be inside a forum thread.' };
+  }
+  if (!runtime.githubToken) {
+    return { ok: false, error: '`GITHUB_TOKEN` (with **Issues: Read & Write**) is not configured.' };
+  }
+  if (pushedDiscordToGhMsgs.has(message.id)) {
+    return { ok: false, alreadyPushed: true, error: 'That message was already synced to GitHub.' };
+  }
+
+  const linked = resolveLinkedOpenOrAnyGithubIssueForThread(message.channel.id);
+  if (!linked) {
+    return { ok: false, error: 'This thread is not linked to a GitHub issue. Use `/issues link` or `/createissue` first.' };
+  }
+  const { row, issue } = linked;
+  if (!opts.allowClosed && issue.state !== 'open') {
+    return { ok: false, error: `Linked issue \`${issue.issue_key}\` is currently **closed** on GitHub.` };
+  }
+
+  const rawText = String(message.cleanContent || '').trim();
+  const atts = message.attachments ? [...message.attachments.values()] : [];
+  if (!rawText && atts.length === 0) {
+    return { ok: false, error: 'Message has no text or attachments to sync.' };
+  }
+
+  const authorBadge = formatDiscordAuthorForGithub(message.guildId, message, row);
+  const cleanBody = sanitizeForGithubIssue(rawText).slice(0, 2800);
+  const bodyLines = [
+    `> 💬 **Update from Discord** by ${authorBadge} ([Jump to message](${message.url}))`,
+    '',
+  ];
+  if (cleanBody) bodyLines.push(cleanBody);
+  if (atts.length > 0) {
+    bodyLines.push(
+      '',
+      '**Attachments:**',
+      ...atts.slice(0, 5).map((a) => `- [${sanitizeForGithubIssue(a.name || 'attachment')}](${a.url})`)
+    );
+  }
+  bodyLines.push('', `<!-- devhelper-discord-sync:${message.id} -->`);
+  const payloadBody = bodyLines.join('\n').slice(0, 3800);
+
+  pushedDiscordToGhMsgs.set(message.id, Date.now());
+  try {
+    const res = await fetch(`https://api.github.com/repos/${issue.repo}/issues/${issue.number}/comments`, {
+      method: 'POST',
+      headers: {
+        ...githubHeaders(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ body: payloadBody }),
+      signal: AbortSignal.timeout(15000),
+    });
+    captureGithubRateLimit(res.headers);
+    const raw = await res.text();
+    if (!res.ok) {
+      pushedDiscordToGhMsgs.delete(message.id);
+      throw new Error(`GitHub HTTP ${res.status}: ${raw.slice(0, 220)}`);
+    }
+    const created = JSON.parse(raw);
+    const commentId = Number(created?.id || 0);
+    const commentUrl = String(created?.html_url || issue.html_url || '');
+
+    // Advance cursor immediately so GitHub->Discord poller won't mirror our own pushed comment back
+    if (commentId > 0) {
+      db.prepare(
+        'UPDATE github_issues SET last_synced_comment_id = MAX(last_synced_comment_id, ?), last_synced_comment_at = ? WHERE LOWER(issue_key) = LOWER(?)'
+      ).run(commentId, String(created.created_at || new Date().toISOString()), issue.issue_key);
+    }
+
+    await message.react('📤').catch(() => {});
+    addAuditLog(
+      message.guildId,
+      'commits',
+      opts.pushedBy || 'bot (discord->gh)',
+      `${issue.issue_key} <- <#${message.channel.id}>`,
+      '',
+      'Pushed Discord reply to GitHub',
+      truncate(cleanBody || `${atts.length} attachment(s)`, 160)
+    );
+    log(`[DISCORD->GH COMMENT] Pushed msg ${message.id} -> ${issue.issue_key} (${opts.pushedBy || 'auto'})`);
+    return { ok: true, issueKey: issue.issue_key, commentUrl };
+  } catch (e) {
+    pushedDiscordToGhMsgs.delete(message.id);
+    recordError('pushDiscordMessageToGithubIssue', e);
+    return { ok: false, error: e.message };
+  }
+}
+
+async function updateGithubIssueStateFromDiscord(issue, nextState, stateReason, thread, actorTag = 'staff', reason = '') {
+  if (!db || isShuttingDown || !runtime.githubToken || !issue || !issue.repo || !issue.number) {
+    return { ok: false, error: 'Missing GitHub token or linked issue.' };
+  }
+
+  const desiredState = nextState === 'open' ? 'open' : 'closed';
+  const body = { state: desiredState };
+  if (desiredState === 'closed' && ['completed', 'not_planned', 'duplicate'].includes(stateReason)) {
+    body.state_reason = stateReason;
+  } else if (desiredState === 'open') {
+    body.state_reason = 'reopened';
+  }
+
+  try {
+    const res = await fetch(`https://api.github.com/repos/${issue.repo}/issues/${issue.number}`, {
+      method: 'PATCH',
+      headers: {
+        ...githubHeaders(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    captureGithubRateLimit(res.headers);
+    const raw = await res.text();
+    if (!res.ok) {
+      throw new Error(`GitHub HTTP ${res.status}: ${raw.slice(0, 220)}`);
+    }
+    const updated = JSON.parse(raw);
+    const updatedAt = String(updated?.updated_at || new Date().toISOString());
+
+    // Update local DB state immediately so pollIssuesForRepo does not echo this change back into Discord
+    db.prepare(
+      'UPDATE github_issues SET state = ?, updated_at = ?, updated_at_ms = ? WHERE LOWER(issue_key) = LOWER(?)'
+    ).run(desiredState, updatedAt, Date.parse(updatedAt) || Date.now(), issue.issue_key);
+
+    addAuditLog(
+      thread?.guildId || null,
+      'commits',
+      actorTag,
+      issue.issue_key,
+      issue.state,
+      `${desiredState}${body.state_reason ? ` (${body.state_reason})` : ''}`,
+      truncate(reason || 'Synced status from Discord thread tags', 200)
+    );
+    log(`[DISCORD->GH STATUS] ${actorTag} set ${issue.issue_key} -> ${desiredState} (${body.state_reason || 'default'})`);
+    return { ok: true, issueKey: issue.issue_key, state: desiredState, stateReason: body.state_reason || '', htmlUrl: issue.html_url };
+  } catch (e) {
+    recordError('updateGithubIssueStateFromDiscord', e);
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleDiscordTagChangeForGithubSync(thread, oldTagNames, newTagNames, actorTag = 'staff') {
+  if (!db || isShuttingDown || !thread || !thread.isThread() || !thread.guild) return false;
+  if (!runtime.githubToken) return false;
+  // Never echo a tag change that originally came FROM GitHub!
+  if (/github-sync/i.test(String(actorTag || ''))) return false;
+
+  const linked = resolveLinkedOpenOrAnyGithubIssueForThread(thread.id);
+  if (!linked) return false;
+  const { issue } = linked;
+
+  const completedRe = /^(fixed|resolved|solved|implemented)$/i;
+  const notPlannedRe = /^(won'?t fix|wont fix|declined)$/i;
+  const anyCloseRe = /^(fixed|resolved|solved|implemented|won'?t fix|wont fix|declined)$/i;
+
+  const hadClose = (oldTagNames || []).some((t) => anyCloseRe.test(String(t).trim()));
+  const nowCompleted = (newTagNames || []).some((t) => completedRe.test(String(t).trim()));
+  const nowNotPlanned = (newTagNames || []).some((t) => notPlannedRe.test(String(t).trim()));
+  const nowClosed = nowCompleted || nowNotPlanned;
+
+  let desiredState = null;
+  let stateReason = '';
+  let triggerSummary = '';
+
+  if (nowClosed && !hadClose && issue.state === 'open') {
+    desiredState = 'closed';
+    stateReason = nowNotPlanned && !nowCompleted ? 'not_planned' : 'completed';
+    triggerSummary = `Discord thread tagged \`${newTagNames.join(', ')}\` by ${actorTag}`;
+  } else if (hadClose && !nowClosed && issue.state === 'closed') {
+    desiredState = 'open';
+    stateReason = 'reopened';
+    triggerSummary = `Discord thread reopened (tags: \`${newTagNames.join(', ') || 'none'}\`) by ${actorTag}`;
+  } else {
+    return false;
+  }
+
+  // If opt-in auto-sync is ON, apply directly and notify cleanly
+  if (runtime.discordToGithubStatusEnabled) {
+    const res = await updateGithubIssueStateFromDiscord(issue, desiredState, stateReason, thread, `${actorTag} (auto-gh-sync)`, triggerSummary);
+    if (res.ok) {
+      const verb = desiredState === 'closed' ? `closed (\`${stateReason}\`)` : 'reopened';
+      await thread
+        .send({
+          content: `🔄 **GitHub Synced:** [${issue.issue_key} — ${truncate(issue.title, 90)}](<${issue.html_url}>) was automatically **${verb}** to match this thread.`,
+          flags: MessageFlags.SuppressNotifications,
+          allowedMentions: { parse: [] },
+        })
+        .catch(() => {});
+      await sendToStaffLogChannel(
+        thread.guild,
+        `🔄 Synced **${issue.issue_key}** → \`${desiredState}\` (\`${stateReason}\`) after <#${thread.id}> tags changed.`
+      );
+      return true;
+    }
+    return false;
+  }
+
+  // Safe default when auto-sync is OFF: offer a 1-tap staff button to close/reopen the linked GitHub issue
+  const syncId = crypto.randomBytes(6).toString('hex');
+  pendingGhSyncActions.set(syncId, {
+    guildId: thread.guildId,
+    threadId: thread.id,
+    issueKey: issue.issue_key,
+    action: desiredState === 'closed' ? 'close' : 'reopen',
+    stateReason,
+    reason: triggerSummary,
+    createdAtMs: Date.now(),
+  });
+
+  const actionLabel = desiredState === 'closed' ? `Close on GitHub (${stateReason})` : 'Reopen on GitHub';
+  const embed = new EmbedBuilder()
+    .setColor(desiredState === 'closed' ? 0x2ecc71 : 0x3498db)
+    .setTitle(`🔄 Sync Linked GitHub Issue? (${issue.issue_key})`)
+    .setDescription(
+      `**Thread:** <#${thread.id}> (**${truncate(thread.name, 90)}**)\n` +
+        `**GitHub Issue:** [${issue.issue_key} — ${truncate(issue.title, 100)}](<${issue.html_url}>)\n` +
+        `**Change:** ${triggerSummary}\n` +
+        `Tap below to **${desiredState === 'closed' ? `close as \`${stateReason}\`` : 'reopen'}** on GitHub.`
+    )
+    .setFooter({ text: 'Tip: Enable automatic sync via /config dev-tools discord_to_github_status:True' })
+    .setTimestamp();
+
+  const btnRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`gh_sync:apply:${syncId}`)
+      .setLabel(actionLabel)
+      .setStyle(desiredState === 'closed' ? ButtonStyle.Success : ButtonStyle.Primary)
+      .setEmoji(desiredState === 'closed' ? '✅' : '🔄'),
+    new ButtonBuilder()
+      .setCustomId(`gh_sync:skip:${syncId}`)
+      .setLabel('Skip')
+      .setStyle(ButtonStyle.Secondary)
+      .setEmoji('❌')
+  );
+
+  const sent =
+    (await sendToConfirmChannel(thread.guild, '', [embed], [btnRow])) ||
+    (await thread.send({ embeds: [embed], components: [btnRow], flags: MessageFlags.SuppressNotifications }).catch(() => null));
+  return Boolean(sent);
+}
+
+async function handleGithubSyncButton(interaction) {
+  if (!isStaffMember(interaction.memberPermissions)) {
+    return interaction.reply({ content: '🔒 Staff only.', flags: MessageFlags.Ephemeral });
+  }
+  const parts = String(interaction.customId || '').split(':');
+  const op = parts[1]; // apply | skip
+  const syncId = parts[2];
+  const entry = syncId ? pendingGhSyncActions.get(syncId) : null;
+  if (!entry) {
+    return interaction.reply({ content: '⏳ That GitHub sync prompt expired.', flags: MessageFlags.Ephemeral });
+  }
+  pendingGhSyncActions.delete(syncId);
+
+  if (op === 'skip') {
+    const emb = EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder())
+      .setColor(0x95a5a6)
+      .setFooter({ text: `Skipped by ${interaction.user.tag}` });
+    return interaction.update({ embeds: [emb], components: [] });
+  }
+
+  await interaction.deferUpdate();
+  const issue = dbGetGithubIssueByKey(entry.issueKey);
+  if (!issue) {
+    return interaction.followUp({ content: `⚠️ Could not find cached issue \`${entry.issueKey}\`.`, flags: MessageFlags.Ephemeral }).catch(() => {});
+  }
+  const thread = await client.channels.fetch(entry.threadId).catch(() => null);
+  const nextState = entry.action === 'reopen' ? 'open' : 'closed';
+  const res = await updateGithubIssueStateFromDiscord(issue, nextState, entry.stateReason, thread, `${interaction.user.tag} (confirmed)`, entry.reason);
+
+  if (!res.ok) {
+    return interaction.followUp({
+      content: `❌ GitHub update failed: \`${truncate(res.error, 200)}\`\n*(Make sure \`GITHUB_TOKEN\` has **Issues: Read & Write** permission.)*`,
+      flags: MessageFlags.Ephemeral,
+    }).catch(() => {});
+  }
+
+  const doneEmbed = EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder())
+    .setColor(0x2ecc71)
+    .setFooter({ text: `✅ ${nextState === 'closed' ? `Closed (${entry.stateReason})` : 'Reopened'} on GitHub by ${interaction.user.tag}` });
+  await interaction.editReply({ embeds: [doneEmbed], components: [] }).catch(() => {});
+
+  if (thread && thread.isThread() && interaction.channelId !== thread.id) {
+    await thread
+      .send({
+        content: `🔄 **GitHub Updated:** [${issue.issue_key}](<${issue.html_url}>) was **${nextState === 'closed' ? `closed (\`${entry.stateReason}\`)` : 'reopened'}** by ${interaction.user.tag}.`,
+        flags: MessageFlags.SuppressNotifications,
+        allowedMentions: { parse: [] },
+      })
+      .catch(() => {});
+  }
+}
+
 async function mirrorGithubIssueUpdatesToDiscord(issue, opts = {}) {
   if (!db || !issue || !issue.issue_key || !issue.repo || !issue.number) return 0;
   const linkedRows = getLinkedThreadsForGithubIssue(issue.issue_key, issue.html_url);
@@ -4194,6 +4560,7 @@ async function mirrorGithubIssueUpdatesToDiscord(issue, opts = {}) {
       const assoc = String(c.author_association || '').toUpperCase();
       const roleBadge = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc) ? ' *(Dev/Maintainer)*' : '';
       const rawBody = String(c.body || '').replace(/\r\n/g, '\n');
+      if (/<!--\s*devhelper-discord-sync:/i.test(rawBody)) continue; // Never echo our own Discord->GitHub pushed comments back
       let cleanBody = rawBody;
       let previousBody;
       do {
@@ -5007,7 +5374,7 @@ const NL_COMMAND_SYSTEM_PROMPT = [
   '12. "add_memory" — Save a permanent staff knowledge note (`/memory add`). Put the clean note in `nl_text`.',
   '13. "post_faq" — Post a saved FAQ entry into this channel. Put exact FAQ ID from SAVED FAQS in `nl_id`.',
   '14. "cancel_jobs" — Stop/cancel an in-progress bot command/summary. Set `nl_all` to "true" if they asked to stop all jobs, else "false".',
-  '15. "toggle_setting" (Admin only) — Change ONE safe automation toggle. `nl_setting_key` MUST be one of: auto_tag, auto_summary, assist_mode, patrol, commit_review, community_tags, github_dup, auto_merge, chat_bug_offer, auto_faq, quick_fix, quick_fix_pin, sticky_poll, stale_nudge, auto_refresh_summary, skills, nl_commands, secret_scanner, permalink_preview. `nl_setting_value` MUST be "true"/"false" (or for assist_mode: "auto"|"manual"|"off").',
+  '15. "toggle_setting" (Admin only) — Change ONE safe automation toggle. `nl_setting_key` MUST be one of: auto_tag, auto_summary, assist_mode, patrol, commit_review, community_tags, github_dup, auto_merge, chat_bug_offer, auto_faq, quick_fix, quick_fix_pin, sticky_poll, stale_nudge, auto_refresh_summary, skills, nl_commands, secret_scanner, permalink_preview, auto_draft_github_issue, discord_to_github_comments, discord_to_github_status. `nl_setting_value` MUST be "true"/"false" (or for assist_mode: "auto"|"manual"|"off").',
   '16. "snooze_thread" — Temporarily silence/pause/mute/snooze the bot in this thread or channel while devs diagnose (triggers on "shut up", "be quiet", "snooze", "pause here", "stop messaging", "chup", "mute yourself", "wake up", "unsnooze", "resume", etc. in ANY language). Set `nl_mode` to "on" (snooze) or "off" (wake up/unsnooze). Put requested duration in MINUTES as a plain integer string in `nl_id` (default "60" if no duration mentioned; e.g. "30" for 30m, "120" for 2h, "1440" for 24h).',
   '',
   'OUTPUT RULES:',
@@ -6108,6 +6475,9 @@ async function applyTagsDirectly(thread, tagObjects, actor, reason) {
       removeStickyBugPoll(thread).catch(() => {});
     }
   }
+  handleDiscordTagChangeForGithubSync(thread, beforeNames, nextNames, actor).catch((e) =>
+    console.warn(new Date().toISOString(), `[DISCORD->GH TAG SYNC WARN] #${thread.name}: ${e.message}`)
+  );
   return true;
 }
 
@@ -6525,9 +6895,9 @@ async function runBackgroundTriage(threadId, isNewThread = false) {
     return;
   }
 
-  // Full Semantic Catalog for AI (ALL open GitHub issues + ALL open Discord threads — NO keyword pre-filtering!)
-  const fullCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, false);
-  const compactCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, true);
+  // Hybrid FTS5 + Recent Catalog for AI (pins relevant older issues + newest open issues — 0 extra AI tokens!)
+  const fullCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, false, fullContextText);
+  const compactCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, true, fullContextText);
 
   const fixedCandidates =
     tagInfo.forumKind === 'bug'
@@ -7334,6 +7704,18 @@ async function mergeThreadsWorkflow(dupThread, origThread, actorUser, lockDuplic
     scheduleSummaryAutoRefresh(origThread, { forcePass: true, immediate: true });
   }
 
+  // 7. Auto-draft GitHub issue if duplicate cluster hits 2+ merged duplicates (3+ total reports) or vote threshold!
+  const dupClusterCount = getMergedDuplicateCount(origThread.id);
+  const origVotesNow = getBugVoteCount(origThread.id);
+  if (dupClusterCount >= 2 || origVotesNow >= Math.max(1, Number(runtime.devVoteThreshold) || 3)) {
+    maybeAutoDraftGithubIssueForThread(origThread, {
+      triggerReason:
+        dupClusterCount >= 2
+          ? `Reached ${dupClusterCount} merged duplicate reports (${dupClusterCount + 1} total reports, ${origVotesNow} votes)`
+          : `Reached ${origVotesNow} unique votes after duplicate merge`,
+    }).catch((e) => console.warn(new Date().toISOString(), `[AUTO GH DRAFT WARN] #${origThread.name}: ${e.message}`));
+  }
+
   addAuditLog(
     dupThread.guildId,
     'tags',
@@ -7898,7 +8280,7 @@ async function verifyChatBugOfferWithAi(guildId, rawText, hasMedia = false, rece
   const detectedApp = rawDetectedApp !== 'unknown' ? rawDetectedApp : inferSingleTrackedApp();
   const allowedGhRepos = detectedApp === 'unknown' ? [...runtime.githubRepos] : getAllowedReposForApp(detectedApp);
 
-  const cat = buildOpenCatalogForAi(guildId, null, detectedApp === 'unknown' ? 'both' : detectedApp, allowedGhRepos, true);
+  const cat = buildOpenCatalogForAi(guildId, null, detectedApp === 'unknown' ? 'both' : detectedApp, allowedGhRepos, true, fullContextForApp);
 
   const prompt =
     `Has Attached Media/Screenshot: ${hasMedia ? 'yes' : 'no'}\n` +
@@ -9959,8 +10341,8 @@ async function runPostIntakeDuplicateCheck(thread, transcript, signal = null) {
     await pollAllIssues(false).catch(() => {});
   }
 
-  const fullCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, false);
-  const compactCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, true);
+  const fullCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, false, fullContextText);
+  const compactCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, true, fullContextText);
 
   const needsDeferredTriageTags = Boolean(
     !row.last_triaged_at_ms && canAutoTouchTags(row).allowed && tagInfo.availableTags.length > 0
@@ -12697,6 +13079,24 @@ const commandData = [
             .setDescription('Auto-preview GitHub #L14-L32 code links with syntax highlighting (default: True)')
             .setRequired(false)
         )
+        .addBooleanOption((o) =>
+          o
+            .setName('auto_draft_github_issue')
+            .setDescription('Auto-draft a 1-tap GitHub issue for staff when unlinked bugs hit 3+ votes or 2+ dupes')
+            .setRequired(false)
+        )
+        .addBooleanOption((o) =>
+          o
+            .setName('discord_to_github_comments')
+            .setDescription('Auto-push Staff/OP replies in GitHub-linked threads as comments on GitHub (default: False)')
+            .setRequired(false)
+        )
+        .addBooleanOption((o) =>
+          o
+            .setName('discord_to_github_status')
+            .setDescription('Auto-close/reopen linked GitHub issues when Discord thread tags change (default: False)')
+            .setRequired(false)
+        )
     )
     .addSubcommand((sub) =>
       sub
@@ -13084,6 +13484,11 @@ const commandData = [
     .setName('Move to Bug Reports')
     .setType(ApplicationCommandType.Message)
     .toJSON(),
+
+  new ContextMenuCommandBuilder()
+    .setName('Push to GitHub Issue')
+    .setType(ApplicationCommandType.Message)
+    .toJSON(),
 ];
 
 async function registerCommandsForGuild(guild) {
@@ -13111,7 +13516,7 @@ client.once(Events.ClientReady, async (c) => {
     ...runtime.codingEndpoints.map((p) => p.name),
     ...(runtime.ai ? ['gemini'] : []),
   ];
-  log(`Powered by DevHelper — Built by AGENT-M00N (Discord: agent_moon) | https://github.com/AGENT-M00N/devhelper-bot`);
+  log(`Powered by DevHelper — Built by AGENT-M00N (Discord: agent_moon) | https://github.com/AGENT-M00N/Developer-Watchdog-AI-Bug-Triage-Bot`);
   log(
     `Logged in as ${c.user.tag} (v${BOT_VERSION}) in ${c.guilds.cache.size} server(s) | AI providers: ${
       activeProviders.join(', ') || 'NONE'
@@ -13260,6 +13665,9 @@ client.on(Events.ThreadUpdate, async (oldThread, newThread) => {
           scheduleStickyPollRefresh(newThread, 1500);
         }
       }
+      handleDiscordTagChangeForGithubSync(newThread, oldTagNames, newTagNames, 'staff (manual tag)').catch((e) =>
+        console.warn(new Date().toISOString(), `[DISCORD->GH MANUAL TAG SYNC WARN] #${newThread.name}: ${e.message}`)
+      );
     }
   } catch (e) {
     recordError('ThreadUpdate handler', e);
@@ -13344,6 +13752,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await handleBugActionButton(interaction);
         } else if (cid.startsWith('gh_issue:')) {
           await handleCreateIssueButton(interaction);
+        } else if (cid.startsWith('gh_sync:')) {
+          await handleGithubSyncButton(interaction);
         } else if (cid.startsWith('chat_report:')) {
           await handleChatReportButton(interaction);
         } else if (cid.startsWith('dup_merge:')) {
@@ -13680,6 +14090,27 @@ client.on(Events.MessageCreate, async (message) => {
           (tagInfo.forumKind === 'bug' || tagInfo.forumKind === 'suggestion')
         ) {
           onThreadChatMessageForSticky(message.channel);
+        }
+
+        // Opt-in Discord -> GitHub Comment Push (only when enabled, for Staff or OP replies in open GitHub-linked threads)
+        if (
+          runtime.discordToGithubCommentsEnabled &&
+          runtime.githubToken &&
+          !isStarterMessage &&
+          !mentionsBot &&
+          latestRow &&
+          latestRow.duplicate_github_issue &&
+          !latestRow.merged_into_thread_id
+        ) {
+          const opIdForGh = getRealThreadAuthorId(message.channel, latestRow);
+          const isOpForGh = Boolean(opIdForGh && message.author.id === String(opIdForGh));
+          const cleanLen = (message.cleanContent || '').trim().length;
+          const hasAtt = Boolean(message.attachments && message.attachments.size > 0);
+          if ((isStaff || isOpForGh) && (cleanLen >= 18 || hasAtt)) {
+            pushDiscordMessageToGithubIssue(message, { pushedBy: 'bot (auto-sync)' }).catch((e) =>
+              console.warn(new Date().toISOString(), `[DISCORD->GH AUTO COMMENT WARN] ${e.message}`)
+            );
+          }
         }
 
         // Smart auto-refresh of the pinned Bug Summary when new important details arrive
@@ -14469,6 +14900,9 @@ function buildStatusEmbed(guild, tab = 'all') {
     ['Natural-Language AI Commands (@Bot)', runtime.nlCommandsEnabled],
     ['Secret & Token Leak Auto-Scanner', runtime.secretScannerEnabled],
     ['GitHub Permalink Code Previews', runtime.permalinkPreviewEnabled],
+    ['Auto-Draft GitHub Issue (3+ Votes / 2+ Dupes)', runtime.autoDraftGithubIssueEnabled],
+    ['Discord -> GitHub Comment Auto-Sync', runtime.discordToGithubCommentsEnabled],
+    ['Discord -> GitHub Close/Reopen Auto-Sync', runtime.discordToGithubStatusEnabled],
     ['Auto-FAQ Responder (#general AI)', runtime.autoFaqEnabled],
     ['1-Tap Chat Bug Report Offer (#general AI)', runtime.chatBugOfferEnabled],
     ['Auto Quick-Fix Suggestions (AI)', runtime.quickFixEnabled],
@@ -14501,6 +14935,8 @@ function buildStatusEmbed(guild, tab = 'all') {
       `• **Natural-Language AI Commands (@Bot):** ${formatOnOff(runtime.nlCommandsEnabled, 'multilingual + confirm')}`,
       `• **Secret & Token Leak Auto-Scanner:** ${formatOnOff(runtime.secretScannerEnabled, 'auto-delete + DM rotate alert')}`,
       `• **GitHub Permalink Code Previews:** ${formatOnOff(runtime.permalinkPreviewEnabled, '#L14-L32 syntax snippets')}`,
+      `• **Auto-Draft GitHub Issue:** ${formatOnOff(runtime.autoDraftGithubIssueEnabled, '1-tap confirm @ 3+ votes / 2+ dupes')}`,
+      `• **Discord → GitHub Sync:** Comments ${formatOnOff(runtime.discordToGithubCommentsEnabled)} • Status ${formatOnOff(runtime.discordToGithubStatusEnabled)}`,
       `• **Auto-FAQ Responder (#general AI):** ${formatOnOff(runtime.autoFaqEnabled, `${activeFaqs.length}/${allFaqs.length} active • ${runtime.faqChannelCooldownSec}s ch / ${Math.round(runtime.faqDefaultCooldownSec / 60)}m faq cd`)}`,
       `• **1-Tap Chat Bug Report Offer (#general AI):** ${formatOnOff(runtime.chatBugOfferEnabled, '2-stage AI verified + open-issue check')}`,
       `• **Auto Quick-Fix Suggestions (AI):** ${formatOnOff(runtime.quickFixEnabled, `${activeQfs.length}/${allQfs.length} library fixes`)}`,
@@ -17152,7 +17588,7 @@ async function handlePingCommand(interaction) {
       `Active jobs: **${activeJobs.size}/${MAX_CONCURRENT_JOBS}** | Quota headroom: **~${dash.overallHeadroomPct}%**${dash.bgPaused ? ' *(bg paused)*' : ''}\n` +
       `SQLite Memory: **${openCount}** open threads (**${legacyCount}** legacy-protected) • **${openGhIssues}** open GitHub issues • **${commitCount}** commits\n` +
       `Playbook (\`skills.md\`): **${runtime.skillsEnabled ? 'ON' : 'OFF'}** (${getSkillsSummaryStats().chars} chars • ${getSkillsSummaryStats().sections.length} sections)\n` +
-      `-# Built by **AGENT-M00N** (Discord: \`agent_moon\`) • <https://github.com/AGENT-M00N/devhelper-bot>`,
+      `-# Built by **AGENT-M00N** (Discord: \`agent_moon\`) • <https://github.com/AGENT-M00N/Developer-Watchdog-AI-Bug-Triage-Bot>`,
   });
 }
 
@@ -18841,13 +19277,19 @@ async function handleConfigCommand(interaction) {
   if (sub === 'dev-tools') {
     const scannerOpt = interaction.options.getBoolean('secret_scanner');
     const previewOpt = interaction.options.getBoolean('permalink_preview');
-    if (scannerOpt === null && previewOpt === null) {
+    const autoDraftOpt = interaction.options.getBoolean('auto_draft_github_issue');
+    const d2gCommentsOpt = interaction.options.getBoolean('discord_to_github_comments');
+    const d2gStatusOpt = interaction.options.getBoolean('discord_to_github_status');
+    if (scannerOpt === null && previewOpt === null && autoDraftOpt === null && d2gCommentsOpt === null && d2gStatusOpt === null) {
       return interaction.reply({
         content:
-          `🛡️ **Developer Security & Utility Toggles**\n` +
+          `🛡️ **Developer Security & GitHub Sync Toggles**\n` +
           `• **Secret & Token Leak Auto-Scanner:** **${runtime.secretScannerEnabled ? 'ON' : 'OFF'}**\n` +
           `• **GitHub Permalink Code Previews (\`#L14-L32\`):** **${runtime.permalinkPreviewEnabled ? 'ON' : 'OFF'}**\n` +
-          `-# Toggle anytime with \`/config dev-tools secret_scanner:True|False permalink_preview:True|False\`.`,
+          `• **Auto-Draft GitHub Issue (3+ votes / 2+ dupes):** **${runtime.autoDraftGithubIssueEnabled ? 'ON' : 'OFF'}**\n` +
+          `• **Discord → GitHub Comment Auto-Sync (Staff/OP):** **${runtime.discordToGithubCommentsEnabled ? 'ON' : 'OFF'}** *(manual right-click \`Push to GitHub Issue\` always available)*\n` +
+          `• **Discord → GitHub Close/Reopen Auto-Sync:** **${runtime.discordToGithubStatusEnabled ? 'ON' : 'OFF'}** *(when OFF, prompts staff with 1-tap button)*\n` +
+          `-# Toggle anytime with \`/config dev-tools\`.`,
         flags: MessageFlags.Ephemeral,
       });
     }
@@ -18865,6 +19307,18 @@ async function handleConfigCommand(interaction) {
     if (previewOpt !== null) {
       dbSetConfig('permalink_preview_enabled', String(previewOpt));
       changes.push(`GitHub Permalink Code Previews → **${previewOpt ? 'ON' : 'OFF'}**`);
+    }
+    if (autoDraftOpt !== null) {
+      dbSetConfig('auto_draft_github_issue_enabled', String(autoDraftOpt));
+      changes.push(`Auto-Draft GitHub Issue (3+ votes / 2+ dupes) → **${autoDraftOpt ? 'ON' : 'OFF'}**`);
+    }
+    if (d2gCommentsOpt !== null) {
+      dbSetConfig('discord_to_github_comments_enabled', String(d2gCommentsOpt));
+      changes.push(`Discord → GitHub Comment Auto-Sync → **${d2gCommentsOpt ? 'ON' : 'OFF'}**`);
+    }
+    if (d2gStatusOpt !== null) {
+      dbSetConfig('discord_to_github_status_enabled', String(d2gStatusOpt));
+      changes.push(`Discord → GitHub Close/Reopen Auto-Sync → **${d2gStatusOpt ? 'ON' : 'OFF'}**`);
     }
     reloadRuntimeConfig();
     addAuditLog(interaction.guildId, 'config', interaction.user.tag, 'dev-tools', '', changes.join(' | '), 'Updated dev-tools toggles');
@@ -20049,6 +20503,8 @@ async function notifyDevsForBugImpact(thread, opts = {}) {
   const appLabel = app && app !== 'unknown' && app !== 'auto' ? formatAppDisplayName(app) : 'Unspecified';
   const forumRule = getForumRule(thread.parentId);
   const impBadge = forumRule && forumRule.importance !== 'normal' ? ` • ${formatForumImportanceBadge(forumRule.importance)}` : '';
+  const dupCount = getMergedDuplicateCount(thread.id);
+  const linkedGhKey = String(row?.duplicate_github_issue || '').trim();
   const summaryPreview = truncate(row?.summary_card || row?.starter_text || '*(Open the thread to view details)*', 320);
   const threadUrl = `https://discord.com/channels/${guild.id}/${thread.id}`;
   const isManual = opts.trigger === 'manual';
@@ -20066,7 +20522,10 @@ async function notifyDevsForBugImpact(thread, opts = {}) {
       `**Thread:** <#${thread.id}> ([Open Thread](${threadUrl}))\n` +
         `**Title:** ${truncate(thread.name, 140)}\n` +
         `**App:** \`${appLabel}\`${impBadge} • **Tags:** ${tagInfo.appliedTags.length ? tagInfo.appliedTags.map((t) => `\`${t}\``).join(', ') : '*(none)*'}\n` +
-        `**Impact:** ${mode === 'suggestion' ? '👍' : '🙋'} **${votes}** ${mode === 'suggestion' ? 'upvote' : 'Me too vote'}${votes === 1 ? '' : 's'} • 🔔 **${watchers}** watching\n` +
+        `**Impact:** ${mode === 'suggestion' ? '👍' : '🙋'} **${votes}** ${mode === 'suggestion' ? 'upvote' : 'Me too vote'}${votes === 1 ? '' : 's'} • 🔔 **${watchers}** watching` +
+        (dupCount > 0 ? ` • 🔀 **${dupCount}** merged dup${dupCount === 1 ? '' : 's'}` : '') +
+        '\n' +
+        (linkedGhKey ? `**GitHub:** \`${linkedGhKey}\`\n` : '') +
         (isManual && opts.triggeredBy ? `**Escalated by:** ${opts.triggeredBy}\n` : '') +
         `\n**Summary:** ${summaryPreview}`
     )
@@ -20077,11 +20536,24 @@ async function notifyDevsForBugImpact(thread, opts = {}) {
     })
     .setTimestamp();
 
+  const alertComponents = [];
+  if (!linkedGhKey && runtime.githubToken && runtime.githubRepos.length > 0) {
+    alertComponents.push(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`gh_issue:draft:${thread.id}`)
+          .setLabel('Draft GitHub Issue')
+          .setStyle(ButtonStyle.Primary)
+          .setEmoji('📝')
+      )
+    );
+  }
+
   const roleId = runtime.devNotifyRoleByGuild[guild.id];
   const pingText = roleId ? `<@&${roleId}>` : '';
   const extraOpts = roleId ? { allowedMentions: { roles: [roleId] } } : { allowedMentions: { parse: [] } };
 
-  const sentMsg = await sendToDevAlertChannel(guild, pingText, [embed], [], extraOpts);
+  const sentMsg = await sendToDevAlertChannel(guild, pingText, [embed], alertComponents, extraOpts);
   if (sentMsg) {
     addAuditLog(
       guild.id,
@@ -20092,6 +20564,14 @@ async function notifyDevsForBugImpact(thread, opts = {}) {
       `Notified devs in <#${sentMsg.channelId}> (${votes} votes)`,
       isManual ? 'Manual Notify Devs button' : `Reached ${opts.milestone || votes} vote milestone`
     );
+
+    // If Auto-Draft GitHub Issue is ON and this milestone alert is for an unlinked thread, auto-post a 1-tap draft card!
+    if (!isManual && !linkedGhKey && runtime.autoDraftGithubIssueEnabled) {
+      maybeAutoDraftGithubIssueForThread(thread, {
+        triggerReason: `Reached ${opts.milestone || votes} ${mode === 'suggestion' ? 'upvotes' : 'Me too votes'}${dupCount > 0 ? ` (+ ${dupCount} merged dup${dupCount === 1 ? '' : 's'})` : ''}`,
+      }).catch((e) => console.warn(new Date().toISOString(), `[AUTO GH DRAFT WARN] #${thread.name}: ${e.message}`));
+    }
+
     return { sent: true, channelId: sentMsg.channelId };
   }
   return { sent: false, channelId: null };
@@ -21440,6 +21920,28 @@ async function handleMessageContextMenu(interaction) {
     return handleThreadAnalysis(interaction, mode);
   }
 
+  if (cmdName === 'Push to GitHub Issue') {
+    const targetMsg = interaction.targetMessage;
+    if (!targetMsg || targetMsg.author?.bot) {
+      return interaction.reply({
+        content: '⚠️ Right-click a human message (not a bot message) inside a GitHub-linked thread.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const res = await pushDiscordMessageToGithubIssue(targetMsg, {
+      pushedBy: interaction.user.tag,
+      allowClosed: true,
+    });
+    if (!res.ok) {
+      return interaction.editReply(`⚠️ ${res.error}`);
+    }
+    return interaction.editReply(
+      `✅ Synced that message to **\`${res.issueKey}\`** on GitHub!` +
+        (res.commentUrl ? `\n🔗 [View comment on GitHub ↗](<${res.commentUrl}>)` : '')
+    );
+  }
+
   if (cmdName === 'Pin as Quick Fix') {
     if (!channel || !channel.isThread()) {
       return interaction.reply({ content: '⚠️ Use **Pin as Quick Fix** inside a bug or support thread.', flags: MessageFlags.Ephemeral });
@@ -21782,6 +22284,167 @@ function sanitizeForGithubIssue(text) {
     .trim();
 }
 
+function getMergedDuplicateCount(canonicalThreadId) {
+  if (!db || isShuttingDown || !canonicalThreadId) return 0;
+  try {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM threads
+         WHERE (merged_into_thread_id = ? OR (possible_duplicate_of = ? AND is_excluded = 1))
+           AND thread_id <> ?`
+      )
+      .get(String(canonicalThreadId), String(canonicalThreadId), String(canonicalThreadId));
+    return Number(row?.c || 0);
+  } catch (_) {
+    return 0;
+  }
+}
+
+async function createPendingGithubIssueDraft(thread, opts = {}) {
+  if (!db || isShuttingDown || !thread || !thread.isThread()) {
+    return { ok: false, error: 'Thread or database unavailable.' };
+  }
+  const {
+    repoChoice = 'auto',
+    customTitle = '',
+    includeTranscript = false,
+    createdBy = 'bot (auto-escalate)',
+    triggerReason = '',
+  } = opts;
+
+  const tagInfo = getThreadTagInfo(thread);
+  const row = dbGetThread(thread.id);
+  const { records } = await fetchThreadMessages(thread, null, { includeSelfBot: false, maxMessages: 20 }).catch(() => ({ records: [] }));
+  const rawContext = records.map((r) => r.content).filter(Boolean).join('\n');
+  const fullText = `${thread.name}\n${row?.starter_text || ''}\n${row?.summary_card || ''}\n${rawContext.slice(0, 2000)}`;
+  const effectiveRepoChoice = resolveRepoChoiceForChannel(repoChoice, thread);
+  const targetRepo = resolveIssueTargetRepo(effectiveRepoChoice, fullText);
+  if (!targetRepo) {
+    return { ok: false, error: 'No GitHub repositories are configured. Add one via `/config repo`.' };
+  }
+
+  const issueTitle = truncate(sanitizeForGithubIssue(customTitle || thread.name), 140);
+  const voteCount = getBugVoteCount(thread.id);
+  const dupCount = getMergedDuplicateCount(thread.id);
+  const threadUrl = `https://discord.com/channels/${thread.guildId}/${thread.id}`;
+  const isSug = tagInfo.forumKind === 'suggestion';
+  const labels = isSug ? ['enhancement'] : ['bug'];
+
+  const safeSummary = sanitizeForGithubIssue(
+    row?.summary_card || row?.starter_text || '(No summary recorded yet — see linked Discord thread.)'
+  );
+
+  // Privacy-safe by default: no reporter username and no raw chat transcript unless explicitly opted in
+  const dupPart = dupCount > 0 ? ` (across ${dupCount + 1} reports)` : '';
+  const bodyParts = [
+    `> Imported from Discord thread: [${sanitizeForGithubIssue(thread.name)}](${threadUrl})`,
+    `> **Affected / Votes:** ${voteCount + 1}${dupPart} | **Tags:** ${tagInfo.appliedTags.join(', ') || 'none'}`,
+    '',
+    '### Summary',
+    safeSummary,
+  ];
+  if (row?.suspected_files?.length && row.suspected_files[0] !== '(none-matched)') {
+    bodyParts.push('', '### Suspected Files', row.suspected_files.map((f) => `- \`${f}\``).join('\n'));
+  }
+  if (row?.crash_fingerprint) {
+    bodyParts.push('', `**Crash Fingerprint:** \`${row.crash_fingerprint}\``);
+  }
+  if (includeTranscript && records.length > 0) {
+    const anonLines = records
+      .map((r) => `#${r.n}: ${sanitizeForGithubIssue(r.content || '(attachment only)')}`)
+      .join('\n');
+    const safeTranscript = trimMiddle(anonLines, 1600).replace(/```/g, "'''");
+    bodyParts.push(
+      '',
+      '<details><summary>Anonymized Discord Context</summary>',
+      '',
+      '```text',
+      safeTranscript,
+      '```',
+      '</details>'
+    );
+  }
+
+  // Keep total body under 3,400 chars so 100% of the exact body fits in the confirmation preview below!
+  const issueBody = bodyParts.join('\n').slice(0, 3400);
+  const draftId = crypto.randomBytes(6).toString('hex');
+
+  db.prepare(
+    `INSERT INTO pending_github_issues (id, guild_id, thread_id, repo, title, body, labels_json, created_by, status, created_at_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+  ).run(draftId, thread.guildId, thread.id, targetRepo, issueTitle, issueBody, JSON.stringify(labels), String(createdBy), Date.now());
+
+  const previewEmbed = new EmbedBuilder()
+    .setColor(0x2ecc71)
+    .setTitle(triggerReason ? '🚀 Auto-Drafted GitHub Issue — Staff Approval Needed' : '📝 Confirm New GitHub Issue — Exact Body Preview')
+    .setDescription(
+      (triggerReason ? `**Trigger:** ${truncate(triggerReason, 160)}\n` : '') +
+        `**Target Repo:** \`${targetRepo}\` • **Labels:** \`${labels.join(', ')}\`\n` +
+        `**Title:** ${issueTitle}\n` +
+        `────────────────────────\n` +
+        issueBody
+    )
+    .setFooter({ text: 'Review every line above before publishing • @mentions & reporter names stripped' })
+    .setTimestamp();
+
+  const btnRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`gh_issue:create:${draftId}`)
+      .setLabel('Create GitHub Issue')
+      .setStyle(ButtonStyle.Success)
+      .setEmoji('✅'),
+    new ButtonBuilder()
+      .setCustomId(`gh_issue:cancel:${draftId}`)
+      .setLabel('Cancel')
+      .setStyle(ButtonStyle.Secondary)
+      .setEmoji('❌')
+  );
+
+  return { ok: true, draftId, targetRepo, issueTitle, issueBody, labels, previewEmbed, btnRow };
+}
+
+async function maybeAutoDraftGithubIssueForThread(thread, opts = {}) {
+  if (!runtime.autoDraftGithubIssueEnabled || !db || isShuttingDown || !thread || !thread.isThread() || !thread.guild) {
+    return false;
+  }
+  if (!runtime.githubToken || runtime.githubRepos.length === 0) return false;
+  if (isChannelInExcludedForum(thread) || isChannelSnoozed(thread.id)) return false;
+
+  const tagInfo = getThreadTagInfo(thread);
+  if (!tagInfo.isForumPost || tagInfo.pinned || tagInfo.isExcluded) return false;
+
+  const row = dbGetThread(thread.id);
+  if (!row || row.duplicate_github_issue || row.merged_into_thread_id) return false;
+
+  // Never create duplicate drafts for the same thread (even if a prior draft was cancelled or created)
+  const existingDraft = db
+    .prepare("SELECT id, status FROM pending_github_issues WHERE thread_id = ? AND status IN ('pending', 'creating', 'created') LIMIT 1")
+    .get(thread.id);
+  if (existingDraft) return false;
+
+  const triggerReason = String(opts.triggerReason || 'Crossed impact escalation threshold');
+  const draftRes = await createPendingGithubIssueDraft(thread, {
+    createdBy: 'bot (auto-draft)',
+    triggerReason,
+  });
+  if (!draftRes.ok) return false;
+
+  const sent = await sendToDevAlertChannel(thread.guild, '', [draftRes.previewEmbed], [draftRes.btnRow]);
+  if (!sent) return false;
+
+  addAuditLog(
+    thread.guildId,
+    'commits',
+    'bot (auto-draft)',
+    `<#${thread.id}>`,
+    '',
+    `Drafted GH issue for ${draftRes.targetRepo}`,
+    triggerReason
+  );
+  log(`[AUTO GH DRAFT] Posted 1-tap GitHub issue draft (${draftRes.draftId}) for #${thread.name}: ${triggerReason}`);
+  return true;
+}
+
 async function handleCreateIssueCommand(interaction) {
   if (!isStaffMember(interaction.memberPermissions)) {
     return interaction.reply({ content: '🔒 `/createissue` is for staff only.', flags: MessageFlags.Ephemeral });
@@ -21811,94 +22474,17 @@ async function handleCreateIssueCommand(interaction) {
   const repoChoice = typeof interaction.options?.getString === 'function' ? (interaction.options.getString('repo') || 'auto') : 'auto';
   const customTitle = (interaction.options.getString('title') || '').trim();
   const includeTranscript = Boolean(interaction.options.getBoolean('include_transcript'));
-  const tagInfo = getThreadTagInfo(channel);
-  const row = dbGetThread(channel.id);
 
-  // Fetch recent messages for repo detection (and anonymized transcript ONLY if staff explicitly opted in)
-  const { records } = await fetchThreadMessages(channel, null, { includeSelfBot: false, maxMessages: 20 });
-  const rawContext = records.map((r) => r.content).filter(Boolean).join('\n');
-  const fullText = `${channel.name}\n${row?.starter_text || ''}\n${row?.summary_card || ''}\n${rawContext.slice(0, 2000)}`;
-  const effectiveRepoChoice = resolveRepoChoiceForChannel(repoChoice, channel);
-  const targetRepo = resolveIssueTargetRepo(effectiveRepoChoice, fullText);
-  if (!targetRepo) {
-    return interaction.editReply('⚠️ No GitHub repositories are configured. Add one via `/config repo`.');
+  const draftRes = await createPendingGithubIssueDraft(channel, {
+    repoChoice,
+    customTitle,
+    includeTranscript,
+    createdBy: interaction.user.tag,
+  });
+  if (!draftRes.ok) {
+    return interaction.editReply(`⚠️ ${draftRes.error}`);
   }
-
-  const issueTitle = truncate(sanitizeForGithubIssue(customTitle || channel.name), 140);
-  const voteCount = getBugVoteCount(channel.id);
-  const threadUrl = `https://discord.com/channels/${interaction.guildId}/${channel.id}`;
-  const isSug = tagInfo.forumKind === 'suggestion';
-  const labels = isSug ? ['enhancement'] : ['bug'];
-
-  const safeSummary = sanitizeForGithubIssue(
-    row?.summary_card || row?.starter_text || '(No summary recorded yet — see linked Discord thread.)'
-  );
-
-  // Privacy-safe by default: no reporter username and no raw chat transcript unless explicitly opted in
-  const bodyParts = [
-    `> Imported from Discord thread: [${sanitizeForGithubIssue(channel.name)}](${threadUrl})`,
-    `> **Affected / Votes:** ${voteCount + 1} | **Tags:** ${tagInfo.appliedTags.join(', ') || 'none'}`,
-    '',
-    '### Summary',
-    safeSummary,
-  ];
-  if (row?.suspected_files?.length && row.suspected_files[0] !== '(none-matched)') {
-    bodyParts.push('', '### Suspected Files', row.suspected_files.map((f) => `- \`${f}\``).join('\n'));
-  }
-  if (row?.crash_fingerprint) {
-    bodyParts.push('', `**Crash Fingerprint:** \`${row.crash_fingerprint}\``);
-  }
-  if (includeTranscript && records.length > 0) {
-    const anonLines = records
-      .map((r) => `#${r.n}: ${sanitizeForGithubIssue(r.content || '(attachment only)')}`)
-      .join('\n');
-    const safeTranscript = trimMiddle(anonLines, 1600).replace(/```/g, "'''");
-    bodyParts.push(
-      '',
-      '<details><summary>Anonymized Discord Context</summary>',
-      '',
-      '```text',
-      safeTranscript,
-      '```',
-      '</details>'
-    );
-  }
-
-  // Keep total body under 3,500 chars so 100% of the exact body fits in the confirmation preview below!
-  const issueBody = bodyParts.join('\n').slice(0, 3500);
-  const draftId = crypto.randomBytes(6).toString('hex');
-
-  db.prepare(
-    `INSERT INTO pending_github_issues (id, guild_id, thread_id, repo, title, body, labels_json, created_by, status, created_at_ms)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
-  ).run(draftId, interaction.guildId, channel.id, targetRepo, issueTitle, issueBody, JSON.stringify(labels), interaction.user.tag, Date.now());
-
-  const previewEmbed = new EmbedBuilder()
-    .setColor(0x2ecc71)
-    .setTitle('📝 Confirm New GitHub Issue — Exact Body Preview')
-    .setDescription(
-      `**Target Repo:** \`${targetRepo}\` • **Labels:** \`${labels.join(', ')}\`\n` +
-        `**Title:** ${issueTitle}\n` +
-        `────────────────────────\n` +
-        issueBody
-    )
-    .setFooter({ text: 'Review every line above before publishing • @mentions & reporter names stripped' })
-    .setTimestamp();
-
-  const btnRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`gh_issue:create:${draftId}`)
-      .setLabel('Create GitHub Issue')
-      .setStyle(ButtonStyle.Success)
-      .setEmoji('✅'),
-    new ButtonBuilder()
-      .setCustomId(`gh_issue:cancel:${draftId}`)
-      .setLabel('Cancel')
-      .setStyle(ButtonStyle.Secondary)
-      .setEmoji('❌')
-  );
-
-  return interaction.editReply({ embeds: [previewEmbed], components: [btnRow] });
+  return interaction.editReply({ embeds: [draftRes.previewEmbed], components: [draftRes.btnRow] });
 }
 
 async function handleCreateIssueButton(interaction) {
@@ -21906,10 +22492,38 @@ async function handleCreateIssueButton(interaction) {
     return interaction.reply({ content: '🔒 Staff only.', flags: MessageFlags.Ephemeral });
   }
   const parts = String(interaction.customId || '').split(':');
-  const action = parts[1]; // create | cancel
+  const action = parts[1]; // create | cancel | draft
   const draftId = parts[2];
   if (!db || !draftId) {
     return interaction.reply({ content: '⚠️ Draft not found.', flags: MessageFlags.Ephemeral });
+  }
+
+  // On-demand 1-tap Draft button on Dev Impact Alert embeds (`gh_issue:draft:<threadId>`)
+  if (action === 'draft') {
+    if (!runtime.githubToken) {
+      return interaction.reply({
+        content: '⚠️ `GITHUB_TOKEN` is not configured. Add a token with **Issues: Read & Write** via `/config key-add` first.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const targetThread =
+      interaction.guild?.channels.cache.get(draftId) ||
+      (await client.channels.fetch(draftId).catch(() => null));
+    if (!targetThread || !targetThread.isThread()) {
+      return interaction.editReply('⚠️ Could not find that thread anymore.');
+    }
+    const tRow = dbGetThread(targetThread.id);
+    if (tRow && tRow.duplicate_github_issue) {
+      return interaction.editReply(`ℹ️ This thread is already linked to GitHub issue \`${tRow.duplicate_github_issue}\`.`);
+    }
+    const draftRes = await createPendingGithubIssueDraft(targetThread, {
+      createdBy: interaction.user.tag,
+    });
+    if (!draftRes.ok) {
+      return interaction.editReply(`⚠️ ${draftRes.error}`);
+    }
+    return interaction.editReply({ embeds: [draftRes.previewEmbed], components: [draftRes.btnRow] });
   }
 
   const draft = db.prepare('SELECT * FROM pending_github_issues WHERE id = ?').get(draftId);
@@ -22959,7 +23573,9 @@ function isNonQaBotWidgetMessage(botMsg) {
         cid.startsWith('tag_confirm:') ||
         cid.startsWith('qf_') ||
         cid.startsWith('cfix_') ||
-        cid.startsWith('nl_act:')
+        cid.startsWith('nl_act:') ||
+        cid.startsWith('gh_issue:') ||
+        cid.startsWith('gh_sync:')
       ) {
         return true;
       }
@@ -23084,6 +23700,9 @@ const SAFE_NL_SETTINGS = {
   nl_commands: { dbKey: 'nl_commands_enabled', label: 'Natural-Language AI Commands', type: 'bool', getCur: () => runtime.nlCommandsEnabled, cmdArg: 'enabled', slashBase: '/config nl-commands' },
   secret_scanner: { dbKey: 'secret_scanner_enabled', label: 'Secret & Token Leak Auto-Scanner', type: 'bool', getCur: () => runtime.secretScannerEnabled, cmdArg: 'secret_scanner', slashBase: '/config dev-tools' },
   permalink_preview: { dbKey: 'permalink_preview_enabled', label: 'GitHub Permalink Code Previews', type: 'bool', getCur: () => runtime.permalinkPreviewEnabled, cmdArg: 'permalink_preview', slashBase: '/config dev-tools' },
+  auto_draft_github_issue: { dbKey: 'auto_draft_github_issue_enabled', label: 'Auto-Draft GitHub Issue (3+ votes / 2+ dupes)', type: 'bool', getCur: () => runtime.autoDraftGithubIssueEnabled, cmdArg: 'auto_draft_github_issue', slashBase: '/config dev-tools' },
+  discord_to_github_comments: { dbKey: 'discord_to_github_comments_enabled', label: 'Discord -> GitHub Comment Auto-Sync', type: 'bool', getCur: () => runtime.discordToGithubCommentsEnabled, cmdArg: 'discord_to_github_comments', slashBase: '/config dev-tools' },
+  discord_to_github_status: { dbKey: 'discord_to_github_status_enabled', label: 'Discord -> GitHub Close/Reopen Auto-Sync', type: 'bool', getCur: () => runtime.discordToGithubStatusEnabled, cmdArg: 'discord_to_github_status', slashBase: '/config dev-tools' },
 };
 
 function pruneExpiredNlActions() {
@@ -25583,6 +26202,8 @@ process.on('unhandledRejection', (e) => recordError('unhandledRejection', e));
 process.on('uncaughtException', (e) => recordError('uncaughtException', e));
 
 function shutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   log(`${signal} received, shutting down`);
   for (const job of activeJobs.values()) {
     job.controller.abort(new CommandCancelledError('bot shutdown'));
@@ -25597,12 +26218,26 @@ function shutdown(signal) {
   pendingOpFixedTimers.clear();
   for (const t of pendingSummaryRefreshTimers.values()) clearTimeout(t?.timer || t);
   pendingSummaryRefreshTimers.clear();
-  server.close();
+  for (const t of pendingChatBugOffers.values()) clearTimeout(t);
+  pendingChatBugOffers.clear();
   try {
-    if (db) db.close();
+    server.close();
+    if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
   } catch (_) {}
-  client.destroy().finally(() => process.exit(0));
-  setTimeout(() => process.exit(0), 5000).unref();
+  Promise.resolve(client.destroy())
+    .catch(() => {})
+    .finally(() => {
+      try {
+        if (db) db.close();
+      } catch (_) {}
+      process.exit(0);
+    });
+  setTimeout(() => {
+    try {
+      if (db) db.close();
+    } catch (_) {}
+    process.exit(0);
+  }, 5000).unref();
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
@@ -25681,6 +26316,10 @@ if (!DISCORD_TOKEN) {
       pruneTimestampMap(opQaCapNoticeCd, 60 * 60 * 1000);
       pruneTimestampMap(generalChatAiBurstCd, 30 * 60 * 1000);
       pruneTimestampMap(threadMsgAiBurstCd, 30 * 60 * 1000);
+      pruneTimestampMap(pushedDiscordToGhMsgs, 6 * 60 * 60 * 1000);
+      for (const [k, v] of pendingGhSyncActions.entries()) {
+        if (now - (v?.createdAtMs || 0) > 30 * 60 * 1000) pendingGhSyncActions.delete(k);
+      }
       for (const [k, v] of botCreatedThreads.entries()) {
         if (now > v) botCreatedThreads.delete(k);
       }
