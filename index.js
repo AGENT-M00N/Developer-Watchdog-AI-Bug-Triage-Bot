@@ -125,7 +125,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.25.0';
+const BOT_VERSION = '12.26.0';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -133,6 +133,7 @@ const BOT_USER_AGENT = `${BOT_NAME.replace(/[^a-zA-Z0-9._-]+/g, '-')}/${BOT_VERS
 const DISCORD_TOKEN = envClean(process.env.DISCORD_TOKEN);
 const BOT_SECRET_KEY = envClean(process.env.BOT_SECRET_KEY);
 const STATUS_SECRET = envClean(process.env.STATUS_SECRET);
+const DASHBOARD_URL_ENV = envClean(process.env.DASHBOARD_URL).replace(/\/+$/, '');
 const PORT = process.env.PORT || 3000;
 
 const DB_PATH = path.join(__dirname, 'bot-memory.db');
@@ -366,6 +367,7 @@ const runtime = {
   autoDraftGithubIssueEnabled: false, // auto-draft a GitHub issue (with 1-tap staff Confirm) at 3+ votes or 2+ merged dupes
   discordToGithubCommentsEnabled: false, // opt-in auto-push of staff/OP replies in linked threads to GitHub issues
   discordToGithubStatusEnabled: false, // opt-in auto-close/reopen linked GitHub issues when Discord thread tags change
+  dashboardBaseUrl: DASHBOARD_URL_ENV, // public http(s)://host:port for /dashboard magic login links
   permalinkPreviewEnabled: true, // auto-preview GitHub #L14-L32 code links with syntax highlighting
   botOwnerIds: [], // Discord user IDs allowed to run /selfedit (from BOT_OWNER_ID env or /selfedit setup)
   botOwnerFromEnv: false, // true when BOT_OWNER_ID env var locks owner immutably
@@ -452,6 +454,9 @@ const aiDetectedWorkaroundMsgs = new Set(); // msgId flagged by AI as a communit
 const communityFixPromptCd = new Map(); // threadId -> lastMs (prevents repeat OP fix-confirm prompts)
 const pendingNlActions = new Map(); // actionId -> { guildId, channelId, requesterId, isAdminAction, action, resolved, createdAtMs }
 const pendingGhSyncActions = new Map(); // syncId -> { guildId, threadId, issueKey, action: 'close'|'reopen', stateReason, reason, createdAtMs }
+const dashboardMagicTokens = new Map(); // oneTimeToken -> { userId, userTag, guildId, guildName, isAdmin, createdAtMs, expiresAtMs }
+const dashboardSessions = new Map(); // sessionId -> { userId, userTag, guildId, guildName, isAdmin, csrfToken, createdAtMs, expiresAtMs }
+let lastDashboardSyncActionMs = 0;
 const pushedDiscordToGhMsgs = new Map(); // discordMsgId -> pushedAtMs (deduplicates Discord->GitHub comment pushes)
 const pendingSelfEdits = new Map(); // editId -> staged GitHub self-edit awaiting owner confirmation
 const opQaUserCooldowns = new Map(); // threadId:userId -> lastMs
@@ -1231,6 +1236,7 @@ function reloadRuntimeConfig() {
   runtime.autoDraftGithubIssueEnabled = dbGetConfig('auto_draft_github_issue_enabled', 'false') === 'true';
   runtime.discordToGithubCommentsEnabled = dbGetConfig('discord_to_github_comments_enabled', 'false') === 'true';
   runtime.discordToGithubStatusEnabled = dbGetConfig('discord_to_github_status_enabled', 'false') === 'true';
+  runtime.dashboardBaseUrl = (envClean(dbGetConfig('dashboard_base_url', '')) || DASHBOARD_URL_ENV).replace(/\/+$/, '');
 
   const envOwnerIds = envClean(process.env.BOT_OWNER_ID)
     .split(',')
@@ -11869,7 +11875,1399 @@ function isAuthorizedStatusRequest(req) {
   return crypto.timingSafeEqual(a, b);
 }
 
+// ---------------------------------------------------------------------------
+// Built-In Dark-Mode Web Control Dashboard (/dashboard — Zero Extra Packages!)
+// ---------------------------------------------------------------------------
+const DASHBOARD_MAGIC_TTL_MS = 15 * 60 * 1000; // 15 min single-use magic login link
+const DASHBOARD_SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hour HttpOnly browser session
+const DASHBOARD_COOKIE_NAME = 'dh_sid';
+
+const DASHBOARD_BOOL_SETTINGS = {
+  auto_tag: { dbKey: 'auto_tag_enabled', get: () => runtime.autoTagEnabled },
+  auto_summary: { dbKey: 'auto_summary_enabled', get: () => runtime.autoSummaryEnabled },
+  auto_refresh_summary: { dbKey: 'auto_refresh_summary_enabled', get: () => runtime.autoRefreshSummaryEnabled },
+  assist_include_suggestions: { dbKey: 'assist_include_suggestions', get: () => runtime.assistIncludeSuggestions },
+  community_tags: { dbKey: 'community_tag_sync_enabled', get: () => runtime.communityTagSyncEnabled },
+  github_dup: { dbKey: 'github_dup_autotag_enabled', get: () => runtime.githubDupAutoTagEnabled },
+  auto_merge: { dbKey: 'auto_merge_duplicates_enabled', get: () => runtime.autoMergeDuplicatesEnabled },
+  crash_fingerprint: { dbKey: 'crash_fingerprint_enabled', get: () => runtime.crashFingerprintEnabled },
+  auto_draft_github_issue: { dbKey: 'auto_draft_github_issue_enabled', get: () => runtime.autoDraftGithubIssueEnabled },
+  discord_to_github_comments: { dbKey: 'discord_to_github_comments_enabled', get: () => runtime.discordToGithubCommentsEnabled },
+  discord_to_github_status: { dbKey: 'discord_to_github_status_enabled', get: () => runtime.discordToGithubStatusEnabled },
+  permalink_preview: { dbKey: 'permalink_preview_enabled', get: () => runtime.permalinkPreviewEnabled },
+  secret_scanner: { dbKey: 'secret_scanner_enabled', get: () => runtime.secretScannerEnabled },
+  nl_commands: { dbKey: 'nl_commands_enabled', get: () => runtime.nlCommandsEnabled },
+  auto_faq: { dbKey: 'auto_faq_enabled', get: () => runtime.autoFaqEnabled },
+  chat_bug_offer: { dbKey: 'chat_bug_offer_enabled', get: () => runtime.chatBugOfferEnabled },
+  quick_fix: { dbKey: 'quick_fix_enabled', get: () => runtime.quickFixEnabled },
+  quick_fix_pin: { dbKey: 'quick_fix_auto_pin', get: () => runtime.quickFixAutoPin },
+  sticky_poll: { dbKey: 'sticky_poll_enabled', get: () => runtime.stickyPollEnabled },
+  stale_nudge: { dbKey: 'stale_nudge_enabled', get: () => runtime.staleNudgeEnabled },
+  patrol: { dbKey: 'patrol_enabled', get: () => runtime.patrolEnabled },
+  commit_review: { dbKey: 'commit_review_enabled', get: () => runtime.commitReviewEnabled },
+  skills: { dbKey: 'skills_enabled', get: () => runtime.skillsEnabled },
+  deepwiki: { dbKey: 'deepwiki_enabled', get: () => runtime.deepwikiEnabled },
+  auto_backup: { dbKey: 'auto_backup_enabled', get: () => runtime.autoBackupEnabled },
+  auto_digest: { dbKey: 'auto_digest_enabled', get: () => runtime.autoDigestEnabled },
+};
+
+const DASHBOARD_INT_SETTINGS = {
+  dev_vote_threshold: { dbKey: 'dev_vote_threshold', min: 1, max: 50, get: () => runtime.devVoteThreshold },
+  reopen_threshold: { dbKey: 'reopen_threshold', min: 2, max: 10, get: () => runtime.reopenThreshold },
+  assist_max_turns: { dbKey: 'assist_max_turns', min: 1, max: 8, get: () => runtime.assistMaxTurns },
+  bg_reserve_pct: { dbKey: 'bg_budget_reserve_pct', min: 5, max: 80, get: () => runtime.bgBudgetReservePct },
+  sticky_quiet_sec: { dbKey: 'sticky_quiet_sec', min: 15, max: 600, get: () => runtime.stickyQuietSec },
+  sticky_min_messages: { dbKey: 'sticky_min_messages', min: 1, max: 30, get: () => runtime.stickyMinMessages },
+  sticky_cooldown_sec: { dbKey: 'sticky_cooldown_sec', min: 30, max: 3600, get: () => runtime.stickyCooldownSec },
+  faq_channel_cooldown_sec: { dbKey: 'faq_channel_cooldown_sec', min: 15, max: 3600, get: () => runtime.faqChannelCooldownSec },
+  faq_default_cooldown_sec: { dbKey: 'faq_default_cooldown_sec', min: 30, max: 7200, get: () => runtime.faqDefaultCooldownSec },
+};
+
+function pruneDashboardAuthStores() {
+  const now = Date.now();
+  for (const [tok, rec] of dashboardMagicTokens.entries()) {
+    if (!rec || now > rec.expiresAtMs) dashboardMagicTokens.delete(tok);
+  }
+  for (const [sid, sess] of dashboardSessions.entries()) {
+    if (!sess || now > sess.expiresAtMs) dashboardSessions.delete(sid);
+  }
+}
+
+function createDashboardMagicToken({ userId, userTag, guildId, guildName, isAdmin }) {
+  pruneDashboardAuthStores();
+  if (dashboardMagicTokens.size >= 50) {
+    const oldest = dashboardMagicTokens.keys().next().value;
+    if (oldest) dashboardMagicTokens.delete(oldest);
+  }
+  const token = crypto.randomBytes(24).toString('hex');
+  const now = Date.now();
+  dashboardMagicTokens.set(token, {
+    userId: String(userId),
+    userTag: String(userTag),
+    guildId: String(guildId),
+    guildName: String(guildName || 'Discord Server'),
+    isAdmin: Boolean(isAdmin),
+    createdAtMs: now,
+    expiresAtMs: now + DASHBOARD_MAGIC_TTL_MS,
+  });
+  return token;
+}
+
+function parseHttpCookies(cookieHeader) {
+  const out = {};
+  const raw = String(cookieHeader || '');
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    let v = part.slice(eq + 1).trim();
+    try {
+      v = decodeURIComponent(v);
+    } catch (_) {}
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+function getDashboardSessionFromReq(req) {
+  const cookies = parseHttpCookies(req.headers?.cookie);
+  const sid = cookies[DASHBOARD_COOKIE_NAME];
+  if (!sid) return null;
+  const sess = dashboardSessions.get(sid);
+  if (!sess) return null;
+  if (Date.now() > sess.expiresAtMs) {
+    dashboardSessions.delete(sid);
+    return null;
+  }
+  return { sid, ...sess };
+}
+
+function isRequestHttps(req) {
+  const xf = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xf === 'https') return true;
+  if (runtime.dashboardBaseUrl && runtime.dashboardBaseUrl.toLowerCase().startsWith('https://')) return true;
+  return Boolean(req.socket && req.socket.encrypted);
+}
+
+function readJsonRequestBody(req, maxBytes = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (_) {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', (err) => reject(err));
+  });
+}
+
+function sendDashboardJson(res, statusCode, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function sendDashboardHtml(res, statusCode, html, extraHeaders = {}) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' https: data:; frame-ancestors 'none'; base-uri 'self'",
+    ...extraHeaders,
+  });
+  res.end(html);
+}
+
+function buildDashboardBootstrapPayload(sess) {
+  const guildId = sess.guildId;
+  const guild = client.guilds.cache.get(guildId) || null;
+  const dash = computeQuotaDashboard();
+  const skStats = getSkillsSummaryStats();
+
+  seedDefaultFaqsForGuild(guildId, true);
+  seedDefaultQuickFixesForGuild(guildId, true);
+
+  const faqs = dbGetFaqs(guildId, false).map((f) => ({
+    id: f.id,
+    title: f.title,
+    answer: f.answer,
+    keywords: formatFaqKeywordSpec(f.match_groups),
+    enabled: Boolean(f.enabled),
+    cooldown_sec: Number(f.cooldown_sec) || runtime.faqDefaultCooldownSec,
+    uses_count: Number(f.uses_count) || 0,
+  }));
+
+  const quickFixes = dbGetQuickFixes(guildId, false).map((q) => ({
+    id: q.id,
+    title: q.title,
+    steps: q.steps,
+    keywords: formatFaqKeywordSpec(q.match_groups),
+    enabled: Boolean(q.enabled),
+    uses_count: Number(q.uses_count) || 0,
+    worked_count: Number(q.worked_count) || 0,
+    failed_count: Number(q.failed_count) || 0,
+  }));
+
+  const openThreads = dbGetOpenThreads(guildId, 80).map((t) => ({
+    thread_id: t.thread_id,
+    title: t.title,
+    forum_name: t.forum_name,
+    forum_kind: t.forum_kind,
+    applied_tags: t.applied_tags || [],
+    votes: getBugVoteCount(t.thread_id),
+    watchers: getThreadWatcherCount(t.thread_id),
+    github_issue: t.duplicate_github_issue || '',
+    claimed_by: t.claimed_by_name || '',
+    summary_card: t.summary_card || t.starter_text || '',
+    last_activity_ms: Number(t.last_activity_ms) || 0,
+    url: `https://discord.com/channels/${guildId}/${t.thread_id}`,
+  }));
+  openThreads.sort((a, b) => b.votes - a.votes || b.last_activity_ms - a.last_activity_ms);
+
+  const openIssues = dbGetOpenGithubIssues(60).map((g) => ({
+    issue_key: g.issue_key,
+    repo: g.repo,
+    number: g.number,
+    title: g.title,
+    labels: g.labels || [],
+    author_login: g.author_login || '',
+    html_url: g.html_url || '',
+    updated_at: g.updated_at || '',
+  }));
+
+  const skillsHistory = db
+    ? db
+        .prepare('SELECT id, editor, action, summary, LENGTH(content) AS chars, created_at_ms FROM skills_history ORDER BY id DESC LIMIT 15')
+        .all()
+    : [];
+
+  const staffNotes = db
+    ? db
+        .prepare('SELECT id, note, added_by, created_at_ms FROM staff_notes WHERE guild_id = ? ORDER BY id DESC LIMIT 40')
+        .all(String(guildId))
+    : [];
+
+  const auditLogs = getRecentAuditLogs(guildId, 'all', 40).map((r) => ({
+    id: r.id,
+    at_ms: r.at_ms,
+    category: r.category,
+    actor: r.actor,
+    target: r.target,
+    before_state: r.before_state,
+    after_state: r.after_state,
+    reason: r.reason,
+  }));
+
+  const snoozes = listActiveSnoozes(guildId).map((s) => ({
+    channel_id: s.channel_id,
+    channel_name: s.channel_name,
+    snooze_until_ms: s.snooze_until_ms,
+    snoozed_by: s.snoozed_by,
+    reason: s.reason,
+  }));
+
+  const textChannels = guild
+    ? [...guild.channels.cache.values()]
+        .filter((ch) => ch && ch.isTextBased() && !ch.isThread() && ch.type !== ChannelType.GuildForum && ch.type !== ChannelType.GuildMedia)
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 120)
+        .map((ch) => ({ id: ch.id, name: ch.name }))
+    : [];
+
+  const roles = guild
+    ? [...guild.roles.cache.values()]
+        .filter((r) => r && r.id !== guild.id && !r.managed)
+        .sort((a, b) => b.position - a.position)
+        .slice(0, 100)
+        .map((r) => ({ id: r.id, name: r.name }))
+    : [];
+
+  const bools = {};
+  for (const [k, def] of Object.entries(DASHBOARD_BOOL_SETTINGS)) {
+    bools[k] = Boolean(def.get());
+  }
+  const ints = {};
+  for (const [k, def] of Object.entries(DASHBOARD_INT_SETTINGS)) {
+    ints[k] = Number(def.get());
+  }
+
+  return {
+    ok: true,
+    bot: {
+      name: BOT_NAME,
+      projectName: PROJECT_NAME,
+      version: BOT_VERSION,
+      tag: status.botTag || BOT_NAME,
+      ready: status.discordReady,
+      uptimeSec: Math.round(process.uptime()),
+      memoryMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
+      activeJobs: activeJobs.size,
+      maxJobs: MAX_CONCURRENT_JOBS,
+      ftsEnabled: status.ftsEnabled,
+      repos: runtime.githubRepos,
+      dashboardBaseUrl: runtime.dashboardBaseUrl,
+    },
+    session: {
+      userTag: sess.userTag,
+      guildId,
+      guildName: guild ? guild.name : sess.guildName,
+      isAdmin: sess.isAdmin,
+      csrfToken: sess.csrfToken,
+      expiresAtMs: sess.expiresAtMs,
+    },
+    settings: {
+      bools,
+      ints,
+      assist_mode: runtime.assistMode,
+      confirm_mode: runtime.confirmMode,
+      channels: {
+        alert_channel: runtime.alertChannelByGuild[guildId] || '',
+        confirm_channel: runtime.confirmChannelByGuild[guildId] || '',
+        log_channel: runtime.logChannelByGuild[guildId] || '',
+        dev_notify_role: runtime.devNotifyRoleByGuild[guildId] || '',
+      },
+    },
+    guildChannels: textChannels,
+    guildRoles: roles,
+    quota: dash,
+    faqs,
+    quickFixes,
+    skills: {
+      enabled: runtime.skillsEnabled,
+      content: readSkillsMd(),
+      stats: skStats,
+      maxBytes: MAX_SKILLS_FILE_BYTES,
+      history: skillsHistory,
+    },
+    openThreads,
+    openIssues,
+    staffNotes,
+    auditLogs,
+    snoozes,
+  };
+}
+
+function renderDashboardLoginHtml(errorMsg = '') {
+  const safeBot = String(BOT_NAME).replace(/[<>&"']/g, '');
+  const safeErr = String(errorMsg || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return [
+    '<!DOCTYPE html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8" />',
+    '<meta name="viewport" content="width=device-width,initial-scale=1" />',
+    `<title>${safeBot} — Web Control Dashboard</title>`,
+    '<style>',
+    '  :root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#5865f2;--danger:#f85149;--ok:#3fb950}',
+    '  *{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at top,#1b2236 0%,var(--bg) 60%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:20px}',
+    '  .card{width:100%;max-width:460px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:30px;box-shadow:0 20px 60px rgba(0,0,0,.45)}',
+    '  .badge{display:inline-block;padding:4px 10px;border-radius:999px;background:rgba(88,101,242,.18);color:#a5b4fc;font-size:12px;font-weight:600;margin-bottom:12px}',
+    '  h1{margin:0 0 8px;font-size:22px}p{margin:0 0 14px;color:var(--muted);line-height:1.55;font-size:14px}',
+    '  .err{background:rgba(248,81,73,.12);border:1px solid rgba(248,81,73,.4);color:#ffa198;padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:16px}',
+    '  .steps{background:#0d1117;border:1px solid var(--border);border-radius:12px;padding:14px 16px;font-size:13px;line-height:1.7}',
+    '  code{background:rgba(110,118,129,.22);padding:2px 6px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;color:#c9d1d9}',
+    '  .foot{margin-top:16px;font-size:12px;color:var(--muted)}',
+    '</style>',
+    '</head>',
+    '<body>',
+    '  <div class="card">',
+    `    <div class="badge">🛡️ ${safeBot} v${BOT_VERSION}</div>`,
+    '    <h1>Staff Sign-In Required</h1>',
+    '    <p>This control panel is protected by single-use Discord magic links so your server settings stay private without extra passwords or OAuth setup.</p>',
+    safeErr ? `    <div class="err">⚠️ ${safeErr}</div>` : '',
+    '    <div class="steps">',
+    '      <strong>How to sign in:</strong><br/>',
+    '      1. Open your Discord server.<br/>',
+    '      2. Run <code>/dashboard open</code> (Staff / Admin only).<br/>',
+    '      3. Tap the private <strong>Open Web Dashboard</strong> link (valid for 15 min).',
+    '    </div>',
+    '    <div class="foot">API keys &amp; <code>/selfedit</code> stay strictly inside Discord for security.</div>',
+    '  </div>',
+    '</body>',
+    '</html>',
+  ].join('\n');
+}
+
+function renderDashboardAppHtml() {
+  const safeBot = String(BOT_NAME).replace(/[<>&"']/g, '');
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${safeBot} — Control Dashboard</title>
+<style>
+  :root{--bg:#0d1117;--bg2:#111622;--card:#161b22;--card2:#1c2331;--border:#2b3240;--text:#e6edf3;--muted:#8b949e;--accent:#5865f2;--ok:#3fb950;--warn:#d29922;--danger:#f85149}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;min-height:100vh}
+  a{color:#8cb4ff;text-decoration:none}a:hover{text-decoration:underline}
+  .topbar{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;background:rgba(13,17,23,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px}
+  .pill{font-size:11.5px;padding:3px 9px;border-radius:999px;background:rgba(88,101,242,.2);color:#b4beff;font-weight:600}
+  .pill.ok{background:rgba(63,185,80,.18);color:#7ee787}.pill.warn{background:rgba(210,153,34,.2);color:#e3b341}.pill.err{background:rgba(248,81,73,.18);color:#ffa198}
+  .actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .btn{border:1px solid var(--border);background:var(--card2);color:var(--text);padding:7px 12px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;transition:.15s}
+  .btn:hover{border-color:#4b5568;background:#242d3e}.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}.btn.primary:hover{background:#4752c4}
+  .btn.danger{background:rgba(248,81,73,.14);border-color:rgba(248,81,73,.4);color:#ffa198}.btn.danger:hover{background:rgba(248,81,73,.25)}
+  .btn.sm{padding:4px 9px;font-size:12px}.btn:disabled{opacity:.5;cursor:not-allowed}
+  .shell{max-width:1280px;margin:0 auto;padding:18px 18px 60px}
+  .tabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:10px;margin-bottom:18px;border-bottom:1px solid var(--border)}
+  .tab{white-space:nowrap;border:1px solid transparent;background:transparent;color:var(--muted);padding:8px 14px;border-radius:9px;font-size:13.5px;font-weight:600;cursor:pointer}
+  .tab:hover{color:var(--text);background:var(--card)}.tab.active{background:rgba(88,101,242,.18);border-color:rgba(88,101,242,.45);color:#fff}
+  .grid{display:grid;gap:14px}.g4{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}.g2{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px}
+  .card h2{margin:0 0 12px;font-size:15.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .stat-val{font-size:26px;font-weight:700;margin:4px 0}.stat-lbl{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid rgba(43,50,64,.55)}
+  .row:last-child{border-bottom:none}.row-title{font-weight:600;font-size:13.5px}.row-sub{font-size:12px;color:var(--muted);margin-top:2px}
+  .switch{position:relative;display:inline-block;width:42px;height:24px;flex-shrink:0}
+  .switch input{opacity:0;width:0;height:0}
+  .slider{position:absolute;cursor:pointer;inset:0;background:#30363d;border-radius:999px;transition:.2s}
+  .slider:before{position:absolute;content:"";height:18px;width:18px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.2s}
+  input:checked+.slider{background:var(--ok)}input:checked+.slider:before{transform:translateX(18px)}
+  input:disabled+.slider{opacity:.45;cursor:not-allowed}
+  input[type=text],input[type=number],select,textarea{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit}
+  textarea.code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.5;min-height:420px;resize:vertical}
+  .field{margin-bottom:11px}.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px;font-weight:600}
+  .bar-bg{height:8px;background:#21262d;border-radius:999px;overflow:hidden;margin-top:6px}
+  .bar-fill{height:100%;background:var(--ok);border-radius:999px}.bar-fill.warn{background:var(--warn)}.bar-fill.err{background:var(--danger)}
+  table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:9px 10px;border-bottom:1px solid rgba(43,50,64,.65);vertical-align:top}
+  th{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.04em}
+  .table-wrap{overflow-x:auto}
+  .toast{position:fixed;right:18px;bottom:18px;z-index:50;background:#1f2937;border:1px solid var(--border);color:#fff;padding:11px 16px;border-radius:10px;font-size:13px;box-shadow:0 12px 32px rgba(0,0,0,.45);display:none}
+  .toast.ok{border-color:rgba(63,185,80,.6)}.toast.err{border-color:rgba(248,81,73,.6)}
+  .banner{background:rgba(210,153,34,.12);border:1px solid rgba(210,153,34,.35);color:#f0c674;padding:10px 14px;border-radius:10px;font-size:13px;margin-bottom:14px}
+  .muted{color:var(--muted)}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  .flex{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.hidden{display:none!important}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span>⚡ ${safeBot}</span>
+    <span class="pill" id="verBadge">v${BOT_VERSION}</span>
+    <span class="pill ok" id="guildBadge">Loading...</span>
+  </div>
+  <div class="actions">
+    <span class="muted" id="userBadge" style="font-size:12.5px"></span>
+    <button class="btn sm" id="syncBtn">🔄 Sync Repos</button>
+    <button class="btn sm" id="refreshBtn">↻ Refresh</button>
+    <button class="btn sm danger" id="logoutBtn">Sign Out</button>
+  </div>
+</header>
+
+<main class="shell">
+  <nav class="tabs" id="navTabs">
+    <button class="tab active" data-tab="overview">📊 Overview</button>
+    <button class="tab" data-tab="settings">🎛️ Toggles &amp; Settings</button>
+    <button class="tab" data-tab="faqs">📚 FAQs</button>
+    <button class="tab" data-tab="quickfixes">🛠️ Quick Fixes</button>
+    <button class="tab" data-tab="skills">📘 Playbook (skills.md)</button>
+    <button class="tab" data-tab="bugs">🐛 Bugs &amp; Memory</button>
+    <button class="tab" data-tab="logs">📜 Audit Logs</button>
+  </nav>
+
+  <div id="roleNotice" class="banner hidden"></div>
+  <div id="panelRoot">Loading dashboard...</div>
+</main>
+<div id="toast" class="toast"></div>
+
+<script>
+let STATE = null;
+let ACTIVE_TAB = 'overview';
+let EDITING_FAQ = null;
+let EDITING_QF = null;
+let LOG_FILTER = 'all';
+let BUG_SEARCH = '';
+
+const TOGGLE_GROUPS = [
+  {
+    title: '🧠 Triage, Tagging & Summaries',
+    items: [
+      ['auto_tag', 'Auto-Tagging (New Threads)', 'Auto-tags new bug & suggestion posts (never touches legacy posts)'],
+      ['auto_summary', 'Auto Bug Summary (Post-Intake)', 'Posts full code-verified /bugsummary after intake completes'],
+      ['auto_refresh_summary', 'Auto-Refresh Pinned Summary', 'Edits pinned summary in place when major new details arrive'],
+      ['assist_include_suggestions', 'Auto-Assist in #suggestions', 'Also ask clarifying intake questions on new suggestions'],
+      ['community_tags', 'Community Tag Sync (OP Fixed / Reopen)', 'OP says fixed -> FIXED; multiple users still broken -> reopen'],
+      ['github_dup', 'GitHub & Discord Duplicate Auto-Tag', '2-stage AI verification against open issues & threads'],
+      ['auto_merge', 'Auto-Merge High-Confidence Duplicates', 'Automatically merges & locks confirmed duplicate threads'],
+      ['crash_fingerprint', 'Crash Fingerprinting (Zero-AI)', 'Hashes stack traces to catch exact duplicate crashes with 0 AI'],
+    ]
+  },
+  {
+    title: '🔗 Two-Way GitHub & Security',
+    items: [
+      ['auto_draft_github_issue', 'Auto-Draft GitHub Issue (3+ Votes / 2+ Dupes)', 'Posts 1-tap Confirm New GitHub Issue card in Dev Alerts'],
+      ['discord_to_github_comments', 'Discord -> GitHub Comment Auto-Sync', 'Auto-pushes Staff/OP updates in linked threads to GitHub'],
+      ['discord_to_github_status', 'Discord -> GitHub Close/Reopen Auto-Sync', 'Auto-closes/reopens linked GitHub issue on tag change'],
+      ['permalink_preview', 'GitHub #L Permalink Code Previews', 'Auto-expands pasted GitHub #L14-L32 links with syntax highlighting'],
+      ['secret_scanner', 'Secret & Token Leak Auto-Scanner', 'Deletes leaked tokens/keys & DMs user rotation steps'],
+      ['nl_commands', 'Natural-Language AI Commands (@Bot)', 'Allow staff to run safe actions via natural chat + Confirm button'],
+    ]
+  },
+  {
+    title: '💬 Chat, FAQs, Quick Fixes & Polls',
+    items: [
+      ['auto_faq', 'Auto-FAQ Responder (#general AI)', 'Answers repeat questions in #general with anti-flood cooldowns'],
+      ['chat_bug_offer', '1-Tap Chat Bug Report Offer (#general AI)', '2-stage AI verified bug offer with open-issue check & auto-hide'],
+      ['quick_fix', 'Auto Quick-Fix Suggestions', 'Matches saved Quick Fixes on new bug reports'],
+      ['quick_fix_pin', 'Auto-Pin Quick-Fix Cards', 'Pins posted Quick-Fix cards at top of thread'],
+      ['sticky_poll', 'Sticky Poll Bar (Me too / Notify / Devs)', 'Keeps interactive vote/notify bar at bottom of open threads'],
+      ['stale_nudge', 'Stale Waiting-on-OP Nudges (48h / 7d)', 'Nudges silent OP after 48h & flags staff after 7d'],
+    ]
+  },
+  {
+    title: '🛡️ Watchdogs, Playbook & Maintenance',
+    items: [
+      ['patrol', '24/7 Rotating Code Patrol', 'Periodically audits repo files for crash/bug risks (quota >= 40%)'],
+      ['commit_review', 'Auto Commit Diff Bug Review', 'Senior-dev AI bug review on every pushed commit'],
+      ['skills', 'Project Playbook (skills.md)', 'Injects scope-trimmed skills.md rules into AI prompts'],
+      ['deepwiki', 'DeepWiki MCP Semantic Search', 'Queries DeepWiki alongside local code cache during summaries'],
+      ['auto_backup', 'Weekly Auto-Backup (WAL SQLite)', 'Posts verified SQLite backup to staff log channel weekly'],
+      ['auto_digest', 'Weekly Zero-AI Staff Digest', 'Posts weekly backlog & triage digest to staff channel'],
+    ]
+  }
+];
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtAgo(ms) {
+  if (!ms) return '—';
+  const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diff < 60) return diff + 's ago';
+  if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+  if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
+  return Math.floor(diff / 86400) + 'd ago';
+}
+
+function toast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast ' + (isErr ? 'err' : 'ok');
+  el.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(function() { el.style.display = 'none'; }, 3200);
+}
+
+async function api(url, opts) {
+  const o = opts || {};
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, o.headers || {});
+  if (STATE && STATE.session && STATE.session.csrfToken) {
+    headers['X-CSRF-Token'] = STATE.session.csrfToken;
+  }
+  const res = await fetch(url, Object.assign({}, o, { headers: headers, credentials: 'same-origin' }));
+  const data = await res.json().catch(function() { return { ok: false, error: 'Invalid server response' }; });
+  if (res.status === 401) {
+    location.reload();
+    return null;
+  }
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || ('HTTP ' + res.status));
+  }
+  return data;
+}
+
+async function loadData(showToast) {
+  try {
+    STATE = await api('/api/dashboard/bootstrap', { method: 'GET' });
+    if (!STATE) return;
+    document.getElementById('verBadge').textContent = 'v' + STATE.bot.version;
+    document.getElementById('guildBadge').textContent = STATE.session.guildName;
+    document.getElementById('userBadge').textContent = STATE.session.userTag + ' (' + (STATE.session.isAdmin ? 'Admin' : 'Staff') + ')';
+    const notice = document.getElementById('roleNotice');
+    if (!STATE.session.isAdmin) {
+      notice.textContent = 'ℹ️ Signed in with Staff (Manage Messages) access — you can edit FAQs, Quick Fixes, Playbook, Memory & Sync Repos. Administrator permission is required to change Toggles & Settings.';
+      notice.classList.remove('hidden');
+    } else {
+      notice.classList.add('hidden');
+    }
+    render();
+    if (showToast) toast('Dashboard refreshed');
+  } catch (e) {
+    toast('Failed to load: ' + e.message, true);
+  }
+}
+
+document.getElementById('syncBtn').addEventListener('click', triggerSync);
+document.getElementById('refreshBtn').addEventListener('click', function() { loadData(true); });
+document.getElementById('logoutBtn').addEventListener('click', logout);
+
+document.getElementById('navTabs').addEventListener('click', function(e) {
+  const btn = e.target.closest('.tab');
+  if (!btn) return;
+  ACTIVE_TAB = btn.dataset.tab;
+  document.querySelectorAll('.tab').forEach(function(t) { t.classList.toggle('active', t.dataset.tab === ACTIVE_TAB); });
+  render();
+});
+
+const panelRoot = document.getElementById('panelRoot');
+
+panelRoot.addEventListener('change', function(e) {
+  const t = e.target;
+  if (t.dataset.settingBool) {
+    const obj = {};
+    obj[t.dataset.settingBool] = Boolean(t.checked);
+    saveSingleSetting({ bools: obj });
+  } else if (t.dataset.faqToggle) {
+    toggleFaq(t.dataset.faqToggle, Boolean(t.checked));
+  } else if (t.dataset.qfToggle) {
+    toggleQf(t.dataset.qfToggle, Boolean(t.checked));
+  }
+});
+
+panelRoot.addEventListener('input', function(e) {
+  const t = e.target;
+  if (t.id === 'skills_editor') {
+    updateSkillsCounter();
+  } else if (t.id === 'bug_search_input') {
+    BUG_SEARCH = t.value;
+    renderBugsTableOnly();
+  }
+});
+
+panelRoot.addEventListener('click', function(e) {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  if (btn.dataset.unsnooze) return unsnoozeCh(btn.dataset.unsnooze);
+  if (btn.dataset.action === 'saveAdvanced') return saveAdvancedSettings();
+  if (btn.dataset.action === 'newFaq') { EDITING_FAQ = null; return render(); }
+  if (btn.dataset.action === 'saveFaq') return saveFaq();
+  if (btn.dataset.faqEdit) { EDITING_FAQ = Object.assign({}, STATE.faqs.find(function(f) { return f.id === btn.dataset.faqEdit; }) || {}, { _isNew: false }); return render(); }
+  if (btn.dataset.faqDel) return deleteFaq(btn.dataset.faqDel);
+  if (btn.dataset.action === 'newQf') { EDITING_QF = null; return render(); }
+  if (btn.dataset.action === 'saveQf') return saveQf();
+  if (btn.dataset.qfEdit) { EDITING_QF = Object.assign({}, STATE.quickFixes.find(function(q) { return q.id === btn.dataset.qfEdit; }) || {}, { _isNew: false }); return render(); }
+  if (btn.dataset.qfDel) return deleteQf(btn.dataset.qfDel);
+  if (btn.dataset.action === 'saveSkills') return saveSkills();
+  if (btn.dataset.action === 'rollbackSkills') return rollbackSkills();
+  if (btn.dataset.action === 'addNote') return addNote();
+  if (btn.dataset.noteDel) return deleteNote(Number(btn.dataset.noteDel));
+  if (btn.dataset.logCat) { LOG_FILTER = btn.dataset.logCat; return render(); }
+});
+
+function render() {
+  if (!STATE) return;
+  if (ACTIVE_TAB === 'overview') panelRoot.innerHTML = renderOverview();
+  else if (ACTIVE_TAB === 'settings') panelRoot.innerHTML = renderSettings();
+  else if (ACTIVE_TAB === 'faqs') panelRoot.innerHTML = renderFaqs();
+  else if (ACTIVE_TAB === 'quickfixes') panelRoot.innerHTML = renderQuickFixes();
+  else if (ACTIVE_TAB === 'skills') panelRoot.innerHTML = renderSkills();
+  else if (ACTIVE_TAB === 'bugs') panelRoot.innerHTML = renderBugs();
+  else if (ACTIVE_TAB === 'logs') panelRoot.innerHTML = renderLogs();
+}
+
+function renderOverview() {
+  const b = STATE.bot, q = STATE.quota;
+  const openBugs = STATE.openThreads.filter(function(t) { return t.forum_kind === 'bug'; }).length;
+  const openSugs = STATE.openThreads.filter(function(t) { return t.forum_kind === 'suggestion'; }).length;
+  const onToggles = Object.values(STATE.settings.bools).filter(Boolean).length;
+  const totalToggles = Object.keys(STATE.settings.bools).length;
+
+  const provHtml = q.providers.length
+    ? q.providers.map(function(p) {
+        const cls = p.allCooled || p.remPctDaily < 15 ? 'err' : p.remPctDaily < 35 ? 'warn' : '';
+        return '<div class="row"><div style="flex:1">' +
+          '<div class="flex" style="justify-content:space-between"><strong>' + esc(p.label) + '</strong><span class="pill ' + cls + '">' + esc(p.badge) + '</span></div>' +
+          '<div class="row-sub">Today: ' + p.usedToday + '/' + p.rpdCap + ' req (' + p.remPctDaily + '% left) • Min: ' + p.usedThisMin + '/' + p.rpmCap + ' RPM • 429s: ' + p.errors429 + '</div>' +
+          '<div class="bar-bg"><div class="bar-fill ' + cls + '" style="width:' + p.remPctDaily + '%"></div></div>' +
+          '</div></div>';
+      }).join('')
+    : '<p class="muted">No AI providers configured yet. Add keys in Discord via <code>/config key-add</code>.</p>';
+
+  const snoozeHtml = STATE.snoozes.length
+    ? STATE.snoozes.map(function(s) {
+        return '<div class="row"><div><div class="row-title">#' + esc(s.channel_name) + '</div><div class="row-sub">By ' + esc(s.snoozed_by) + ' • ' + esc(s.reason) + '</div></div>' +
+          '<button class="btn sm" data-unsnooze="' + esc(s.channel_id) + '">Wake Up</button></div>';
+      }).join('')
+    : '<div class="muted" style="font-size:13px">No snoozed channels right now.</div>';
+
+  return '<div class="grid g4" style="margin-bottom:14px">' +
+    '<div class="card"><div class="stat-lbl">Open Bugs / Suggestions</div><div class="stat-val">' + openBugs + ' / ' + openSugs + '</div><div class="row-sub">' + STATE.openIssues.length + ' open GitHub issues</div></div>' +
+    '<div class="card"><div class="stat-lbl">AI Quota Headroom</div><div class="stat-val">' + q.overallHeadroomPct + '%</div><div class="row-sub">' + (q.bgPaused ? '🟡 Background paused' : '🟢 Automation active') + '</div></div>' +
+    '<div class="card"><div class="stat-lbl">Active Toggles</div><div class="stat-val">' + onToggles + ' / ' + totalToggles + '</div><div class="row-sub">Assist: ' + esc(STATE.settings.assist_mode.toUpperCase()) + '</div></div>' +
+    '<div class="card"><div class="stat-lbl">Container Health</div><div class="stat-val">' + b.memoryMB + ' MB</div><div class="row-sub">Jobs ' + b.activeJobs + '/' + b.maxJobs + ' • Uptime ' + Math.floor(b.uptimeSec / 60) + 'm</div></div>' +
+  '</div>' +
+  '<div class="grid g2">' +
+    '<div class="card"><h2>🤖 AI Failover &amp; Quota Health <span class="pill">GitHub: ' + (q.github.remaining != null ? q.github.remaining + '/' + q.github.limit : 'n/a') + '</span></h2>' + provHtml + '</div>' +
+    '<div class="card"><h2>📌 Tracked Repos &amp; Snoozed Channels</h2>' +
+      '<div class="row-sub" style="margin-bottom:10px"><strong>Tracked GitHub Repos:</strong> ' + (b.repos.length ? b.repos.map(function(r) { return '<span class="pill" style="margin-right:4px">' + esc(r) + '</span>'; }).join('') : 'None configured') + '</div>' +
+      '<div class="row-sub" style="margin-bottom:12px"><strong>Security Note:</strong> API keys (<code>/config key-add</code>), DB backups (<code>/backup</code>), and <code>/selfedit</code> stay locked inside Discord.</div>' +
+      '<h2 style="margin-top:16px">💤 Snoozed Channels</h2>' + snoozeHtml +
+    '</div>' +
+  '</div>';
+}
+
+function renderSettings() {
+  const dis = STATE.session.isAdmin ? '' : 'disabled';
+  const s = STATE.settings;
+  const groupsHtml = TOGGLE_GROUPS.map(function(g) {
+    const rows = g.items.map(function(item) {
+      const k = item[0], title = item[1], sub = item[2];
+      const checked = s.bools[k] ? 'checked' : '';
+      return '<div class="row"><div><div class="row-title">' + esc(title) + '</div><div class="row-sub">' + esc(sub) + '</div></div>' +
+        '<label class="switch"><input type="checkbox" data-setting-bool="' + esc(k) + '" ' + checked + ' ' + dis + ' /><span class="slider"></span></label></div>';
+    }).join('');
+    return '<div class="card"><h2>' + esc(g.title) + '</h2>' + rows + '</div>';
+  }).join('');
+
+  const chOpts = function(cur) {
+    return '<option value="">(None / Fallback)</option>' + STATE.guildChannels.map(function(c) {
+      return '<option value="' + esc(c.id) + '"' + (c.id === cur ? ' selected' : '') + '>#' + esc(c.name) + '</option>';
+    }).join('');
+  };
+  const roleOpts = function(cur) {
+    return '<option value="">(No Role Ping)</option>' + STATE.guildRoles.map(function(r) {
+      return '<option value="' + esc(r.id) + '"' + (r.id === cur ? ' selected' : '') + '>@' + esc(r.name) + '</option>';
+    }).join('');
+  };
+
+  const advancedCard = '<div class="card" style="margin-top:14px"><h2>⚙️ Modes, Thresholds &amp; Server Channels</h2>' +
+    '<div class="grid g2">' +
+      '<div>' +
+        '<div class="field"><label>Bug Intake Assistant Mode</label><select id="set_assist_mode" ' + dis + '>' +
+          ['off','manual','auto'].map(function(v) { return '<option value="' + v + '"' + (s.assist_mode === v ? ' selected' : '') + '>' + v.toUpperCase() + '</option>'; }).join('') +
+        '</select></div>' +
+        '<div class="field"><label>Tag Confirmation Mode</label><select id="set_confirm_mode" ' + dis + '>' +
+          [['uncertain_only','Uncertain & Closing Only'],['always','Always Ask Confirmation']].map(function(pair) {
+            return '<option value="' + pair[0] + '"' + (s.confirm_mode === pair[0] ? ' selected' : '') + '>' + pair[1] + '</option>';
+          }).join('') +
+        '</select></div>' +
+        '<div class="grid g4">' +
+          '<div class="field"><label>Dev Vote Alert (1-50)</label><input id="int_dev_vote_threshold" type="number" min="1" max="50" value="' + s.ints.dev_vote_threshold + '" ' + dis + '/></div>' +
+          '<div class="field"><label>Reopen Users (2-10)</label><input id="int_reopen_threshold" type="number" min="2" max="10" value="' + s.ints.reopen_threshold + '" ' + dis + '/></div>' +
+          '<div class="field"><label>Assist Max Turns (1-8)</label><input id="int_assist_max_turns" type="number" min="1" max="8" value="' + s.ints.assist_max_turns + '" ' + dis + '/></div>' +
+          '<div class="field"><label>Quota Reserve % (5-80)</label><input id="int_bg_reserve_pct" type="number" min="5" max="80" value="' + s.ints.bg_reserve_pct + '" ' + dis + '/></div>' +
+        '</div>' +
+        '<div class="grid g4">' +
+          '<div class="field"><label>Sticky Quiet (s)</label><input id="int_sticky_quiet_sec" type="number" min="15" max="600" value="' + s.ints.sticky_quiet_sec + '" ' + dis + '/></div>' +
+          '<div class="field"><label>Sticky Min Msgs</label><input id="int_sticky_min_messages" type="number" min="1" max="30" value="' + s.ints.sticky_min_messages + '" ' + dis + '/></div>' +
+          '<div class="field"><label>FAQ Ch CD (s)</label><input id="int_faq_channel_cooldown_sec" type="number" min="15" max="3600" value="' + s.ints.faq_channel_cooldown_sec + '" ' + dis + '/></div>' +
+          '<div class="field"><label>FAQ Item CD (s)</label><input id="int_faq_default_cooldown_sec" type="number" min="30" max="7200" value="' + s.ints.faq_default_cooldown_sec + '" ' + dis + '/></div>' +
+        '</div>' +
+      '</div>' +
+      '<div>' +
+        '<div class="field"><label>Dev Alert Channel (Impact, CI, Auto-Drafts)</label><select id="ch_alert" ' + dis + '>' + chOpts(s.channels.alert_channel) + '</select></div>' +
+        '<div class="field"><label>Tag Confirmation Channel</label><select id="ch_confirm" ' + dis + '>' + chOpts(s.channels.confirm_channel) + '</select></div>' +
+        '<div class="field"><label>Staff Audit Log Channel</label><select id="ch_log" ' + dis + '>' + chOpts(s.channels.log_channel) + '</select></div>' +
+        '<div class="field"><label>Dev Notify Ping Role</label><select id="ch_role" ' + dis + '>' + roleOpts(s.channels.dev_notify_role) + '</select></div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="flex" style="margin-top:8px"><button class="btn primary" data-action="saveAdvanced" ' + dis + '>💾 Save Modes, Thresholds &amp; Channels</button></div>' +
+  '</div>';
+
+  return '<div class="grid g2">' + groupsHtml + '</div>' + advancedCard;
+}
+
+async function saveSingleSetting(payload) {
+  try {
+    await api('/api/dashboard/settings', { method: 'POST', body: JSON.stringify(payload) });
+    toast('Saved & hot-reloaded live');
+    await loadData(false);
+  } catch (e) {
+    toast(e.message, true);
+    await loadData(false);
+  }
+}
+
+async function saveAdvancedSettings() {
+  const payload = {
+    assist_mode: document.getElementById('set_assist_mode').value,
+    confirm_mode: document.getElementById('set_confirm_mode').value,
+    ints: {
+      dev_vote_threshold: Number(document.getElementById('int_dev_vote_threshold').value),
+      reopen_threshold: Number(document.getElementById('int_reopen_threshold').value),
+      assist_max_turns: Number(document.getElementById('int_assist_max_turns').value),
+      bg_reserve_pct: Number(document.getElementById('int_bg_reserve_pct').value),
+      sticky_quiet_sec: Number(document.getElementById('int_sticky_quiet_sec').value),
+      sticky_min_messages: Number(document.getElementById('int_sticky_min_messages').value),
+      faq_channel_cooldown_sec: Number(document.getElementById('int_faq_channel_cooldown_sec').value),
+      faq_default_cooldown_sec: Number(document.getElementById('int_faq_default_cooldown_sec').value),
+    },
+    channels: {
+      alert_channel: document.getElementById('ch_alert').value,
+      confirm_channel: document.getElementById('ch_confirm').value,
+      log_channel: document.getElementById('ch_log').value,
+      dev_notify_role: document.getElementById('ch_role').value,
+    },
+  };
+  await saveSingleSetting(payload);
+}
+
+function renderFaqs() {
+  const cur = EDITING_FAQ || { id: '', title: '', keywords: '', answer: '', cooldown_sec: STATE.settings.ints.faq_default_cooldown_sec || 600, enabled: true, _isNew: true };
+  const rows = STATE.faqs.map(function(f) {
+    return '<div class="row">' +
+      '<div style="flex:1">' +
+        '<div class="flex"><span class="mono" style="color:#a5b4fc">' + esc(f.id) + '</span><strong>' + esc(f.title) + '</strong><span class="pill">' + f.uses_count + ' uses</span></div>' +
+        '<div class="row-sub">' + esc(f.answer.slice(0, 140)) + (f.answer.length > 140 ? '…' : '') + '</div>' +
+      '</div>' +
+      '<div class="flex">' +
+        '<label class="switch"><input type="checkbox" data-faq-toggle="' + esc(f.id) + '" ' + (f.enabled ? 'checked' : '') + ' /><span class="slider"></span></label>' +
+        '<button class="btn sm" data-faq-edit="' + esc(f.id) + '">Edit</button>' +
+        '<button class="btn sm danger" data-faq-del="' + esc(f.id) + '">Del</button>' +
+      '</div>' +
+    '</div>';
+  }).join('') || '<div class="muted">No FAQs configured yet.</div>';
+
+  return '<div class="grid g2">' +
+    '<div class="card"><h2>📚 Server FAQs (' + STATE.faqs.length + ') <button class="btn sm primary" data-action="newFaq">+ New FAQ</button></h2>' + rows + '</div>' +
+    '<div class="card"><h2>' + (cur._isNew ? '➕ Create FAQ' : '✏️ Edit FAQ: ' + esc(cur.id)) + '</h2>' +
+      '<div class="field"><label>Short ID (lowercase, no spaces)</label><input id="faq_id" type="text" value="' + esc(cur.id) + '" ' + (cur._isNew ? '' : 'disabled') + ' placeholder="e.g. download_link" /></div>' +
+      '<div class="field"><label>Title</label><input id="faq_title" type="text" value="' + esc(cur.title) + '" placeholder="Where do I download the latest build?" /></div>' +
+      '<div class="field"><label>Topic Hints for AI (optional)</label><input id="faq_kw" type="text" value="' + esc(cur.keywords) + '" placeholder="download, release, link" /></div>' +
+      '<div class="field"><label>Per-FAQ Cooldown (seconds)</label><input id="faq_cd" type="number" min="30" max="7200" value="' + Number(cur.cooldown_sec || 600) + '" /></div>' +
+      '<div class="field"><label>Bot Reply (Discord Markdown)</label><textarea id="faq_ans" rows="7" placeholder="Reply shown when matched...">' + esc(cur.answer) + '</textarea></div>' +
+      '<div class="flex"><button class="btn primary" data-action="saveFaq">💾 Save FAQ</button><button class="btn" data-action="newFaq">Reset Form</button></div>' +
+    '</div>' +
+  '</div>';
+}
+
+async function toggleFaq(id, enabled) {
+  try {
+    await api('/api/dashboard/faq/toggle', { method: 'POST', body: JSON.stringify({ id: id, enabled: enabled }) });
+    toast('FAQ ' + id + (enabled ? ' enabled' : ' disabled'));
+    await loadData(false);
+  } catch (e) { toast(e.message, true); await loadData(false); }
+}
+async function saveFaq() {
+  try {
+    const id = document.getElementById('faq_id').value.trim();
+    const title = document.getElementById('faq_title').value.trim();
+    const keywords = document.getElementById('faq_kw').value.trim();
+    const cooldown_sec = Number(document.getElementById('faq_cd').value) || 600;
+    const answer = document.getElementById('faq_ans').value.trim();
+    await api('/api/dashboard/faq/save', { method: 'POST', body: JSON.stringify({ id: id, title: title, keywords: keywords, cooldown_sec: cooldown_sec, answer: answer }) });
+    EDITING_FAQ = null;
+    toast('Saved FAQ ' + id);
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+async function deleteFaq(id) {
+  if (!confirm('Delete FAQ "' + id + '"?')) return;
+  try {
+    await api('/api/dashboard/faq/delete', { method: 'POST', body: JSON.stringify({ id: id }) });
+    if (EDITING_FAQ && EDITING_FAQ.id === id) EDITING_FAQ = null;
+    toast('Deleted FAQ ' + id);
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderQuickFixes() {
+  const cur = EDITING_QF || { id: '', title: '', keywords: '', steps: '', enabled: true, _isNew: true };
+  const rows = STATE.quickFixes.map(function(q) {
+    return '<div class="row">' +
+      '<div style="flex:1">' +
+        '<div class="flex"><span class="mono" style="color:#7ee787">' + esc(q.id) + '</span><strong>' + esc(q.title) + '</strong><span class="pill">✅ ' + q.worked_count + ' / ❌ ' + q.failed_count + '</span></div>' +
+        '<div class="row-sub">' + esc(q.steps.slice(0, 140)) + (q.steps.length > 140 ? '…' : '') + '</div>' +
+      '</div>' +
+      '<div class="flex">' +
+        '<label class="switch"><input type="checkbox" data-qf-toggle="' + esc(q.id) + '" ' + (q.enabled ? 'checked' : '') + ' /><span class="slider"></span></label>' +
+        '<button class="btn sm" data-qf-edit="' + esc(q.id) + '">Edit</button>' +
+        '<button class="btn sm danger" data-qf-del="' + esc(q.id) + '">Del</button>' +
+      '</div>' +
+    '</div>';
+  }).join('') || '<div class="muted">No Quick Fixes configured yet.</div>';
+
+  return '<div class="grid g2">' +
+    '<div class="card"><h2>🛠️ Quick-Fix Library (' + STATE.quickFixes.length + ') <button class="btn sm primary" data-action="newQf">+ New Quick Fix</button></h2>' + rows + '</div>' +
+    '<div class="card"><h2>' + (cur._isNew ? '➕ Create Quick Fix' : '✏️ Edit Quick Fix: ' + esc(cur.id)) + '</h2>' +
+      '<div class="field"><label>Short ID (lowercase, no spaces)</label><input id="qf_id" type="text" value="' + esc(cur.id) + '" ' + (cur._isNew ? '' : 'disabled') + ' placeholder="e.g. clear_cache" /></div>' +
+      '<div class="field"><label>Title</label><input id="qf_title" type="text" value="' + esc(cur.title) + '" placeholder="Stuck Loading / Blank Screen" /></div>' +
+      '<div class="field"><label>Topic Hints for AI (optional)</label><input id="qf_kw" type="text" value="' + esc(cur.keywords) + '" placeholder="blank screen, infinite loading" /></div>' +
+      '<div class="field"><label>Simple Numbered Steps</label><textarea id="qf_steps" rows="7" placeholder="1. Restart the app...">' + esc(cur.steps) + '</textarea></div>' +
+      '<div class="flex"><button class="btn primary" data-action="saveQf">💾 Save Quick Fix</button><button class="btn" data-action="newQf">Reset Form</button></div>' +
+    '</div>' +
+  '</div>';
+}
+
+async function toggleQf(id, enabled) {
+  try {
+    await api('/api/dashboard/quickfix/toggle', { method: 'POST', body: JSON.stringify({ id: id, enabled: enabled }) });
+    toast('Quick Fix ' + id + (enabled ? ' enabled' : ' disabled'));
+    await loadData(false);
+  } catch (e) { toast(e.message, true); await loadData(false); }
+}
+async function saveQf() {
+  try {
+    const id = document.getElementById('qf_id').value.trim();
+    const title = document.getElementById('qf_title').value.trim();
+    const keywords = document.getElementById('qf_kw').value.trim();
+    const steps = document.getElementById('qf_steps').value.trim();
+    await api('/api/dashboard/quickfix/save', { method: 'POST', body: JSON.stringify({ id: id, title: title, keywords: keywords, steps: steps }) });
+    EDITING_QF = null;
+    toast('Saved Quick Fix ' + id);
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+async function deleteQf(id) {
+  if (!confirm('Delete Quick Fix "' + id + '"?')) return;
+  try {
+    await api('/api/dashboard/quickfix/delete', { method: 'POST', body: JSON.stringify({ id: id }) });
+    if (EDITING_QF && EDITING_QF.id === id) EDITING_QF = null;
+    toast('Deleted Quick Fix ' + id);
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderSkills() {
+  const sk = STATE.skills;
+  const histOpts = sk.history.length
+    ? sk.history.map(function(h) {
+        return '<option value="' + h.id + '">#' + h.id + ' • ' + esc(h.editor) + ' (' + esc(h.action) + ' • ' + fmtAgo(h.created_at_ms) + ' • ' + h.chars + ' chars)</option>';
+      }).join('')
+    : '<option value="">No saved revisions yet</option>';
+
+  return '<div class="card">' +
+    '<h2>📘 Live Playbook Editor (<code>skills.md</code>) <span class="pill ' + (sk.enabled ? 'ok' : 'warn') + '">' + (sk.enabled ? 'INJECTION ON' : 'INJECTION OFF') + '</span></h2>' +
+    '<div class="row-sub" style="margin-bottom:10px">Changes hot-reload immediately into AI prompts with zero restart. Previous versions are automatically snapshotted to SQLite for 1-click rollback.</div>' +
+    '<div class="field"><textarea id="skills_editor" class="code">' + esc(sk.content) + '</textarea></div>' +
+    '<div class="flex" style="justify-content:space-between">' +
+      '<div class="flex">' +
+        '<button class="btn primary" data-action="saveSkills">💾 Save skills.md</button>' +
+        '<span class="muted mono" id="skillsCounter">' + sk.content.length + ' / ' + sk.maxBytes + ' bytes</span>' +
+      '</div>' +
+      '<div class="flex">' +
+        '<select id="skills_rev" style="width:auto;max-width:340px">' + histOpts + '</select>' +
+        '<button class="btn" data-action="rollbackSkills" ' + (sk.history.length ? '' : 'disabled') + '>↩ Rollback</button>' +
+      '</div>' +
+    '</div>' +
+  '</div>';
+}
+
+function updateSkillsCounter() {
+  const el = document.getElementById('skills_editor');
+  const cnt = document.getElementById('skillsCounter');
+  if (el && cnt && STATE) cnt.textContent = el.value.length + ' / ' + STATE.skills.maxBytes + ' bytes';
+}
+async function saveSkills() {
+  try {
+    const content = document.getElementById('skills_editor').value;
+    await api('/api/dashboard/skills/save', { method: 'POST', body: JSON.stringify({ content: content }) });
+    toast('Saved skills.md & hot-reloaded');
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+async function rollbackSkills() {
+  const revId = Number(document.getElementById('skills_rev').value);
+  if (!revId || !confirm('Rollback skills.md to revision #' + revId + '?')) return;
+  try {
+    await api('/api/dashboard/skills/rollback', { method: 'POST', body: JSON.stringify({ id: revId }) });
+    toast('Rolled back skills.md to #' + revId);
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+
+function buildBugsRowsHtml() {
+  const q = BUG_SEARCH.toLowerCase();
+  const threads = STATE.openThreads.filter(function(t) {
+    return !q || t.title.toLowerCase().includes(q) || t.applied_tags.join(' ').toLowerCase().includes(q) || (t.github_issue || '').toLowerCase().includes(q);
+  });
+  return {
+    count: threads.length,
+    html: threads.slice(0, 45).map(function(t) {
+      return '<tr>' +
+        '<td><a href="' + esc(t.url) + '" target="_blank" rel="noopener"><strong>' + esc(t.title) + '</strong></a><div class="row-sub">#' + esc(t.forum_name) + (t.claimed_by ? ' • Claimed by ' + esc(t.claimed_by) : '') + '</div></td>' +
+        '<td>' + (t.applied_tags.length ? t.applied_tags.map(function(x) { return '<span class="pill" style="margin:0 3px 3px 0">' + esc(x) + '</span>'; }).join('') : '<span class="muted">—</span>') + '</td>' +
+        '<td class="mono">🙋 ' + t.votes + ' / 🔔 ' + t.watchers + '</td>' +
+        '<td class="mono">' + (t.github_issue ? esc(t.github_issue) : '<span class="muted">—</span>') + '</td>' +
+      '</tr>';
+    }).join('') || '<tr><td colspan="4" class="muted">No matching open threads.</td></tr>'
+  };
+}
+
+function renderBugsTableOnly() {
+  const tbody = document.getElementById('bugsTbody');
+  const cnt = document.getElementById('bugsCount');
+  if (!tbody) return;
+  const res = buildBugsRowsHtml();
+  tbody.innerHTML = res.html;
+  if (cnt) cnt.textContent = String(res.count);
+}
+
+function renderBugs() {
+  const res = buildBugsRowsHtml();
+  const noteRows = STATE.staffNotes.map(function(n) {
+    return '<div class="row"><div><div class="row-title" style="font-weight:500">' + esc(n.note) + '</div><div class="row-sub">Added by ' + esc(n.added_by) + ' • ' + fmtAgo(n.created_at_ms) + '</div></div>' +
+      '<button class="btn sm danger" data-note-del="' + n.id + '">Del</button></div>';
+  }).join('') || '<div class="muted" style="font-size:13px">No staff memory notes yet.</div>';
+
+  return '<div class="card" style="margin-bottom:14px">' +
+    '<h2><span>🐛 Open Forum Bugs &amp; Suggestions (<span id="bugsCount">' + res.count + '</span>)</span><input id="bug_search_input" type="text" style="max-width:260px" placeholder="Filter by title, tag, or GH#..." value="' + esc(BUG_SEARCH) + '" /></h2>' +
+    '<div class="table-wrap"><table><thead><tr><th>Thread</th><th>Tags</th><th>Impact</th><th>Linked GitHub</th></tr></thead><tbody id="bugsTbody">' + res.html + '</tbody></table></div>' +
+  '</div>' +
+  '<div class="card">' +
+    '<h2>🧠 Persistent Staff Memory Notes (' + STATE.staffNotes.length + ')</h2>' +
+    '<div class="flex" style="margin-bottom:12px"><input id="new_note_text" type="text" style="flex:1" placeholder="Teach the bot a permanent project fact..." /><button class="btn primary" data-action="addNote">+ Add Note</button></div>' +
+    noteRows +
+  '</div>';
+}
+
+async function addNote() {
+  const el = document.getElementById('new_note_text');
+  const note = (el ? el.value : '').trim();
+  if (!note) return;
+  try {
+    await api('/api/dashboard/memory/add', { method: 'POST', body: JSON.stringify({ note: note }) });
+    toast('Saved memory note');
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+async function deleteNote(id) {
+  try {
+    await api('/api/dashboard/memory/delete', { method: 'POST', body: JSON.stringify({ id: id }) });
+    toast('Removed memory note');
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderLogs() {
+  const cats = ['all','tags','commits','team','config','summary','error'];
+  const filtered = LOG_FILTER === 'all' ? STATE.auditLogs : STATE.auditLogs.filter(function(l) { return l.category === LOG_FILTER; });
+  const rows = filtered.map(function(l) {
+    return '<tr>' +
+      '<td class="mono muted" style="white-space:nowrap">' + fmtAgo(l.at_ms) + '</td>' +
+      '<td><span class="pill ' + (l.category === 'error' ? 'err' : '') + '">' + esc(l.category) + '</span></td>' +
+      '<td>' + esc(l.actor) + '</td>' +
+      '<td class="mono">' + esc(l.target) + '</td>' +
+      '<td>' + (l.before_state ? '<span class="muted">' + esc(l.before_state) + ' → </span>' : '') + '<strong>' + esc(l.after_state) + '</strong>' + (l.reason ? '<div class="row-sub">' + esc(l.reason) + '</div>' : '') + '</td>' +
+    '</tr>';
+  }).join('') || '<tr><td colspan="5" class="muted">No audit logs in this category.</td></tr>';
+
+  return '<div class="card">' +
+    '<h2>📜 Recent Audit Logs <div class="flex">' + cats.map(function(c) {
+      return '<button class="btn sm ' + (LOG_FILTER === c ? 'primary' : '') + '" data-log-cat="' + c + '">' + c + '</button>';
+    }).join('') + '</div></h2>' +
+    '<div class="table-wrap"><table><thead><tr><th>When</th><th>Type</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+  '</div>';
+}
+
+async function triggerSync() {
+  const btn = document.getElementById('syncBtn');
+  btn.disabled = true;
+  try {
+    const r = await api('/api/dashboard/action', { method: 'POST', body: JSON.stringify({ action: 'sync_repos' }) });
+    toast(r.message || 'Repo sync started!');
+  } catch (e) { toast(e.message, true); }
+  finally { setTimeout(function() { btn.disabled = false; }, 3000); }
+}
+
+async function unsnoozeCh(channelId) {
+  try {
+    await api('/api/dashboard/action', { method: 'POST', body: JSON.stringify({ action: 'unsnooze', channelId: channelId }) });
+    toast('Channel woke up');
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function logout() {
+  await api('/dashboard/logout', { method: 'POST', body: '{}' }).catch(function() {});
+  location.href = '/dashboard';
+}
+
+loadData(false);
+</script>
+</body>
+</html>`;
+}
+
+async function handleDashboardHttpRequest(req, res, parsedUrl) {
+  const pathname = parsedUrl.pathname;
+  const method = String(req.method || 'GET').toUpperCase();
+
+  // 1. Magic-Link Sign-In (GET /dashboard/login?token=...)
+  if (pathname === '/dashboard/login' && method === 'GET') {
+    pruneDashboardAuthStores();
+    const token = String(parsedUrl.searchParams.get('token') || '').trim();
+    const rec = token ? dashboardMagicTokens.get(token) : null;
+    if (!rec || Date.now() > rec.expiresAtMs) {
+      dashboardMagicTokens.delete(token);
+      return sendDashboardHtml(res, 401, renderDashboardLoginHtml('That login link expired or was already used. Run /dashboard open in Discord for a fresh link.'));
+    }
+    // Consume one-time token immediately
+    dashboardMagicTokens.delete(token);
+
+    if (dashboardSessions.size >= 50) {
+      const oldestSid = dashboardSessions.keys().next().value;
+      if (oldestSid) dashboardSessions.delete(oldestSid);
+    }
+    const sid = crypto.randomBytes(24).toString('hex');
+    const csrfToken = crypto.randomBytes(16).toString('hex');
+    const now = Date.now();
+    dashboardSessions.set(sid, {
+      userId: rec.userId,
+      userTag: rec.userTag,
+      guildId: rec.guildId,
+      guildName: rec.guildName,
+      isAdmin: rec.isAdmin,
+      csrfToken,
+      createdAtMs: now,
+      expiresAtMs: now + DASHBOARD_SESSION_TTL_MS,
+    });
+
+    const secureFlag = isRequestHttps(req) ? '; Secure' : '';
+    const maxAgeSec = Math.floor(DASHBOARD_SESSION_TTL_MS / 1000);
+    addAuditLog(rec.guildId, 'config', rec.userTag, 'web-dashboard', '', 'Signed in', rec.isAdmin ? 'Admin session' : 'Staff session');
+    log(`[DASHBOARD LOGIN] ${rec.userTag} (${rec.isAdmin ? 'Admin' : 'Staff'}) signed into web dashboard for "${rec.guildName}"`);
+
+    res.writeHead(302, {
+      Location: '/dashboard',
+      'Set-Cookie': `${DASHBOARD_COOKIE_NAME}=${encodeURIComponent(sid)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secureFlag}`,
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+    });
+    return res.end();
+  }
+
+  // 2. Logout (POST /dashboard/logout)
+  if (pathname === '/dashboard/logout' && method === 'POST') {
+    const sess = getDashboardSessionFromReq(req);
+    if (sess) dashboardSessions.delete(sess.sid);
+    const secureFlag = isRequestHttps(req) ? '; Secure' : '';
+    return sendDashboardJson(
+      res,
+      200,
+      { ok: true },
+      { 'Set-Cookie': `${DASHBOARD_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}` }
+    );
+  }
+
+  // 3. Dashboard Page (GET /dashboard or /dashboard/)
+  if ((pathname === '/dashboard' || pathname === '/dashboard/') && method === 'GET') {
+    const sess = getDashboardSessionFromReq(req);
+    if (!sess) {
+      return sendDashboardHtml(res, 200, renderDashboardLoginHtml());
+    }
+    return sendDashboardHtml(res, 200, renderDashboardAppHtml());
+  }
+
+  // 4. Authenticated JSON API (/api/dashboard/*)
+  if (pathname.startsWith('/api/dashboard/')) {
+    const sess = getDashboardSessionFromReq(req);
+    if (!sess) {
+      return sendDashboardJson(res, 401, { ok: false, error: 'Session expired — run /dashboard open in Discord to sign in again.' });
+    }
+
+    if (method === 'GET' && pathname === '/api/dashboard/bootstrap') {
+      return sendDashboardJson(res, 200, buildDashboardBootstrapPayload(sess));
+    }
+
+    if (method !== 'POST') {
+      return sendDashboardJson(res, 405, { ok: false, error: 'Method not allowed' });
+    }
+
+    // Strict CSRF token verification on all state-changing API routes
+    const suppliedCsrf = String(req.headers?.['x-csrf-token'] || '').trim();
+    const csrfOk =
+      suppliedCsrf &&
+      suppliedCsrf.length === sess.csrfToken.length &&
+      crypto.timingSafeEqual(Buffer.from(suppliedCsrf), Buffer.from(sess.csrfToken));
+    if (!csrfOk) {
+      return sendDashboardJson(res, 403, { ok: false, error: 'Invalid CSRF token — refresh the page and try again.' });
+    }
+
+    let body;
+    try {
+      body = await readJsonRequestBody(req, 64 * 1024);
+    } catch (e) {
+      return sendDashboardJson(res, 400, { ok: false, error: e.message });
+    }
+
+    const actor = `${sess.userTag} (web)`;
+    const guildId = sess.guildId;
+
+    // 4a. Settings & Toggles (Admin only)
+    if (pathname === '/api/dashboard/settings') {
+      if (!sess.isAdmin) {
+        return sendDashboardJson(res, 403, { ok: false, error: 'Administrator permission required to change bot toggles & settings.' });
+      }
+      if (!db) return sendDashboardJson(res, 500, { ok: false, error: 'SQLite unavailable' });
+
+      const changes = [];
+      if (body.bools && typeof body.bools === 'object') {
+        for (const [key, val] of Object.entries(body.bools)) {
+          const def = DASHBOARD_BOOL_SETTINGS[key];
+          if (!def || typeof val !== 'boolean') continue;
+          dbSetConfig(def.dbKey, String(val));
+          changes.push(`${key}=${val ? 'ON' : 'OFF'}`);
+        }
+      }
+      if (body.ints && typeof body.ints === 'object') {
+        for (const [key, rawVal] of Object.entries(body.ints)) {
+          const def = DASHBOARD_INT_SETTINGS[key];
+          const num = Math.round(Number(rawVal));
+          if (!def || !Number.isFinite(num)) continue;
+          const clamped = Math.max(def.min, Math.min(def.max, num));
+          dbSetConfig(def.dbKey, String(clamped));
+          changes.push(`${key}=${clamped}`);
+        }
+      }
+      if (typeof body.assist_mode === 'string' && ['off', 'manual', 'auto'].includes(body.assist_mode)) {
+        dbSetConfig('assist_mode', body.assist_mode);
+        changes.push(`assist_mode=${body.assist_mode}`);
+      }
+      if (typeof body.confirm_mode === 'string' && ['uncertain_only', 'always'].includes(body.confirm_mode)) {
+        dbSetConfig('confirm_mode', body.confirm_mode);
+        changes.push(`confirm_mode=${body.confirm_mode}`);
+      }
+      if (body.channels && typeof body.channels === 'object') {
+        const updateGuildMap = (cfgKey, curMap, rawId, label) => {
+          if (rawId === undefined) return;
+          const clean = String(rawId || '').trim();
+          const next = { ...curMap };
+          if (!clean) delete next[guildId];
+          else if (/^\d{15,22}$/.test(clean)) next[guildId] = clean;
+          else return;
+          dbSetJsonConfig(cfgKey, next);
+          changes.push(`${label}=${clean || 'none'}`);
+        };
+        updateGuildMap('alert_channels', runtime.alertChannelByGuild, body.channels.alert_channel, 'alert_ch');
+        updateGuildMap('confirm_channels', runtime.confirmChannelByGuild, body.channels.confirm_channel, 'confirm_ch');
+        updateGuildMap('log_channels', runtime.logChannelByGuild, body.channels.log_channel, 'log_ch');
+        updateGuildMap('dev_notify_roles', runtime.devNotifyRoleByGuild, body.channels.dev_notify_role, 'dev_role');
+      }
+
+      if (changes.length > 0) {
+        reloadRuntimeConfig();
+        addAuditLog(guildId, 'config', actor, 'dashboard settings', '', truncate(changes.join(', '), 280), 'Updated via Web Dashboard');
+      }
+      return sendDashboardJson(res, 200, { ok: true, changes });
+    }
+
+    // 4b. FAQ CRUD (Staff+)
+    if (pathname === '/api/dashboard/faq/save') {
+      if (!db) return sendDashboardJson(res, 500, { ok: false, error: 'SQLite unavailable' });
+      const id = String(body.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 32);
+      const title = String(body.title || '').trim().slice(0, 120);
+      const answer = String(body.answer || '').trim().slice(0, 1800);
+      const groups = parseFaqKeywordSpec(body.keywords || '');
+      const cdSec = Math.max(30, Math.min(7200, Math.round(Number(body.cooldown_sec) || runtime.faqDefaultCooldownSec || DEFAULT_FAQ_COOLDOWN_SEC)));
+      if (!id || !title || !answer) {
+        return sendDashboardJson(res, 400, { ok: false, error: 'FAQ id, title, and answer are required.' });
+      }
+      db.prepare(
+        `INSERT INTO faq_entries (id, guild_id, title, answer, match_groups_json, require_question, enabled, cooldown_sec, uses_count, last_triggered_ms, created_by, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, 1, 1, ?, 0, 0, ?, ?)
+         ON CONFLICT(guild_id, id) DO UPDATE SET
+           title = excluded.title,
+           answer = excluded.answer,
+           match_groups_json = excluded.match_groups_json,
+           cooldown_sec = excluded.cooldown_sec,
+           updated_at_ms = excluded.updated_at_ms`
+      ).run(id, guildId, title, answer, JSON.stringify(groups), cdSec, actor, Date.now());
+      addAuditLog(guildId, 'config', actor, `faq:${id}`, '', title, 'Saved FAQ via Web Dashboard');
+      return sendDashboardJson(res, 200, { ok: true, id });
+    }
+    if (pathname === '/api/dashboard/faq/toggle') {
+      const id = String(body.id || '').trim();
+      const enabled = Boolean(body.enabled);
+      if (!id) return sendDashboardJson(res, 400, { ok: false, error: 'Missing FAQ id' });
+      db.prepare('UPDATE faq_entries SET enabled = ?, updated_at_ms = ? WHERE guild_id = ? AND id = ?').run(enabled ? 1 : 0, Date.now(), guildId, id);
+      addAuditLog(guildId, 'config', actor, `faq:${id}`, '', enabled ? 'ON' : 'OFF', 'Toggled FAQ via Web Dashboard');
+      return sendDashboardJson(res, 200, { ok: true });
+    }
+    if (pathname === '/api/dashboard/faq/delete') {
+      const id = String(body.id || '').trim();
+      if (!id) return sendDashboardJson(res, 400, { ok: false, error: 'Missing FAQ id' });
+      db.prepare('DELETE FROM faq_entries WHERE guild_id = ? AND id = ?').run(guildId, id);
+      addAuditLog(guildId, 'config', actor, `faq:${id}`, 'existed', 'deleted', 'Deleted FAQ via Web Dashboard');
+      return sendDashboardJson(res, 200, { ok: true });
+    }
+
+    // 4c. Quick-Fix CRUD (Staff+)
+    if (pathname === '/api/dashboard/quickfix/save') {
+      if (!db) return sendDashboardJson(res, 500, { ok: false, error: 'SQLite unavailable' });
+      const id = String(body.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 32);
+      const title = String(body.title || '').trim().slice(0, 120);
+      const steps = String(body.steps || '').trim().slice(0, 1800);
+      const groups = parseFaqKeywordSpec(body.keywords || '');
+      if (!id || !title || !steps) {
+        return sendDashboardJson(res, 400, { ok: false, error: 'Quick Fix id, title, and steps are required.' });
+      }
+      db.prepare(
+        `INSERT INTO quick_fixes (id, guild_id, title, steps, match_groups_json, enabled, uses_count, worked_count, failed_count, created_by, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, 1, 0, 0, 0, ?, ?)
+         ON CONFLICT(guild_id, id) DO UPDATE SET
+           title = excluded.title,
+           steps = excluded.steps,
+           match_groups_json = excluded.match_groups_json,
+           updated_at_ms = excluded.updated_at_ms`
+      ).run(id, guildId, title, steps, JSON.stringify(groups), actor, Date.now());
+      addAuditLog(guildId, 'config', actor, `quickfix:${id}`, '', title, 'Saved Quick Fix via Web Dashboard');
+      return sendDashboardJson(res, 200, { ok: true, id });
+    }
+    if (pathname === '/api/dashboard/quickfix/toggle') {
+      const id = String(body.id || '').trim();
+      const enabled = Boolean(body.enabled);
+      if (!id) return sendDashboardJson(res, 400, { ok: false, error: 'Missing Quick Fix id' });
+      db.prepare('UPDATE quick_fixes SET enabled = ?, updated_at_ms = ? WHERE guild_id = ? AND id = ?').run(enabled ? 1 : 0, Date.now(), guildId, id);
+      addAuditLog(guildId, 'config', actor, `quickfix:${id}`, '', enabled ? 'ON' : 'OFF', 'Toggled Quick Fix via Web Dashboard');
+      return sendDashboardJson(res, 200, { ok: true });
+    }
+    if (pathname === '/api/dashboard/quickfix/delete') {
+      const id = String(body.id || '').trim();
+      if (!id) return sendDashboardJson(res, 400, { ok: false, error: 'Missing Quick Fix id' });
+      db.prepare('DELETE FROM quick_fixes WHERE guild_id = ? AND id = ?').run(guildId, id);
+      addAuditLog(guildId, 'config', actor, `quickfix:${id}`, 'existed', 'deleted', 'Deleted Quick Fix via Web Dashboard');
+      return sendDashboardJson(res, 200, { ok: true });
+    }
+
+    // 4d. skills.md Editor & Rollback (Staff+)
+    if (pathname === '/api/dashboard/skills/save') {
+      const content = String(body.content || '').trim();
+      if (!content) return sendDashboardJson(res, 400, { ok: false, error: 'skills.md cannot be empty.' });
+      try {
+        saveSkillsMd(content, { guildId, editor: actor, action: 'web-edit', summary: 'Edited via Web Dashboard' });
+        return sendDashboardJson(res, 200, { ok: true });
+      } catch (e) {
+        return sendDashboardJson(res, 400, { ok: false, error: e.message });
+      }
+    }
+    if (pathname === '/api/dashboard/skills/rollback') {
+      const revId = Number(body.id);
+      const rev = db && revId ? db.prepare('SELECT * FROM skills_history WHERE id = ?').get(revId) : null;
+      if (!rev || !rev.content) {
+        return sendDashboardJson(res, 404, { ok: false, error: 'Revision not found.' });
+      }
+      try {
+        saveSkillsMd(rev.content, { guildId, editor: actor, action: 'web-rollback', summary: `Rolled back to revision #${revId}` });
+        return sendDashboardJson(res, 200, { ok: true });
+      } catch (e) {
+        return sendDashboardJson(res, 400, { ok: false, error: e.message });
+      }
+    }
+
+    // 4e. Staff Memory Notes (Staff+)
+    if (pathname === '/api/dashboard/memory/add') {
+      const note = String(body.note || '').trim().slice(0, 600);
+      if (!note) return sendDashboardJson(res, 400, { ok: false, error: 'Note text is required.' });
+      db.prepare('INSERT INTO staff_notes (guild_id, note, added_by, created_at_ms) VALUES (?, ?, ?, ?)').run(guildId, note, actor, Date.now());
+      addAuditLog(guildId, 'config', actor, 'staff_notes', '', truncate(note, 140), 'Added memory note via Web Dashboard');
+      return sendDashboardJson(res, 200, { ok: true });
+    }
+    if (pathname === '/api/dashboard/memory/delete') {
+      const noteId = Number(body.id);
+      if (!noteId) return sendDashboardJson(res, 400, { ok: false, error: 'Invalid note ID' });
+      db.prepare('DELETE FROM staff_notes WHERE id = ? AND guild_id = ?').run(noteId, guildId);
+      addAuditLog(guildId, 'config', actor, `staff_notes:${noteId}`, 'existed', 'deleted', 'Deleted memory note via Web Dashboard');
+      return sendDashboardJson(res, 200, { ok: true });
+    }
+
+    // 4f. Quick Actions (Sync Repos / Unsnooze Channel)
+    if (pathname === '/api/dashboard/action') {
+      const act = String(body.action || '');
+      if (act === 'sync_repos') {
+        if (Date.now() - lastDashboardSyncActionMs < 30 * 1000) {
+          return sendDashboardJson(res, 429, { ok: false, error: 'Sync already ran within the last 30 seconds — please wait.' });
+        }
+        lastDashboardSyncActionMs = Date.now();
+        addAuditLog(guildId, 'commits', actor, 'syncrepos', '', 'Triggered repo/issue/commit sync', 'Triggered from Web Dashboard');
+        Promise.allSettled([syncAllRepos(), pollAllCommits(false), pollAllIssues(false), pollAllReleases()]).catch(() => {});
+        return sendDashboardJson(res, 200, { ok: true, message: 'Started background sync for repos, commits, issues & releases!' });
+      }
+      if (act === 'unsnooze') {
+        const chId = String(body.channelId || '').trim();
+        if (!/^\d{15,22}$/.test(chId)) return sendDashboardJson(res, 400, { ok: false, error: 'Invalid channel ID' });
+        unsnoozeChannel(chId, guildId, actor);
+        return sendDashboardJson(res, 200, { ok: true });
+      }
+      return sendDashboardJson(res, 400, { ok: false, error: 'Unknown action' });
+    }
+
+    return sendDashboardJson(res, 404, { ok: false, error: 'Unknown dashboard endpoint' });
+  }
+
+  return false; // Not a dashboard route
+}
+
 const server = http.createServer((req, res) => {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(req.url || '/', 'http://localhost');
+  } catch (_) {
+    parsedUrl = new URL('/', 'http://localhost');
+  }
+
+  if (parsedUrl.pathname.startsWith('/dashboard') || parsedUrl.pathname.startsWith('/api/dashboard/')) {
+    handleDashboardHttpRequest(req, res, parsedUrl).catch((e) => {
+      recordError('web dashboard HTTP', e);
+      if (!res.headersSent) {
+        sendDashboardJson(res, 500, { ok: false, error: 'Internal dashboard error' });
+      }
+    });
+    return;
+  }
+
   let body;
   try {
     if (isAuthorizedStatusRequest(req)) {
@@ -11896,7 +13294,7 @@ const server = http.createServer((req, res) => {
   res.end(body);
 });
 server.listen(PORT, '0.0.0.0', () =>
-  log(`HTTP health server listening on port ${PORT} (detailed diagnostics: ${STATUS_SECRET ? 'protected by STATUS_SECRET' : 'disabled — set STATUS_SECRET env var to enable'})`)
+  log(`HTTP server listening on port ${PORT} — Web Dashboard at /dashboard | Health at / (detailed diagnostics: ${STATUS_SECRET ? 'protected by STATUS_SECRET' : 'disabled'})`)
 );
 
 // ---------------------------------------------------------------------------
@@ -11981,6 +13379,33 @@ const commandData = [
     .toJSON(),
 
   new SlashCommandBuilder().setName('ping').setDescription('Check bot latency, active AIs, memory & quota health').toJSON(),
+
+  new SlashCommandBuilder()
+    .setName('dashboard')
+    .setDescription('Open the built-in dark-mode Web Control Dashboard via a 1-tap magic login link (Staff/Admin)')
+    .addSubcommand((sub) =>
+      sub.setName('open').setDescription('Generate a private 15-minute single-use login link for the Web Dashboard')
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('url')
+        .setDescription('Set or view the public http(s)://host:port URL for the Web Dashboard (Admin)')
+        .addStringOption((o) =>
+          o
+            .setName('base_url')
+            .setDescription('e.g. http://node1.wispbyte.com:25565 or https://bot.yourdomain.com')
+            .setRequired(false)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('sessions')
+        .setDescription('View active Web Dashboard sessions or sign everyone out (Admin)')
+        .addBooleanOption((o) =>
+          o.setName('revoke_all').setDescription('Sign out all active browser sessions immediately').setRequired(false)
+        )
+    )
+    .toJSON(),
 
   new SlashCommandBuilder()
     .setName('snooze')
@@ -13875,6 +15300,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await handleHelpCommand(interaction);
       } else if (interaction.commandName === 'ping') {
         await handlePingCommand(interaction);
+      } else if (interaction.commandName === 'dashboard') {
+        await handleDashboardCommand(interaction);
       } else if (interaction.commandName === 'status') {
         await handleStatusCommand(interaction);
       } else if (interaction.commandName === 'snooze') {
@@ -14180,6 +15607,124 @@ function isAdminMember(perms) {
 // ---------------------------------------------------------------------------
 // Interactive /help Command Guide (Overview, Category Dropdown & Per-Command Details)
 // ---------------------------------------------------------------------------
+async function handleDashboardCommand(interaction) {
+  if (!isStaffMember(interaction.memberPermissions)) {
+    return interaction.reply({
+      content: '🔒 `/dashboard` is for staff only (requires Manage Messages or Administrator).',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+  const sub = interaction.options.getSubcommand();
+  const isAdmin = isAdminMember(interaction.memberPermissions);
+
+  if (sub === 'url') {
+    const rawUrl = (interaction.options.getString('base_url') || '').trim().replace(/\/+$/, '');
+    if (!rawUrl) {
+      return interaction.reply({
+        content:
+          `🌐 **Current Web Dashboard URL:** ${runtime.dashboardBaseUrl ? `\`${runtime.dashboardBaseUrl}/dashboard\`` : '*(not set yet)*'}\n` +
+          `• Listening on container port: \`${PORT}\`\n` +
+          `• Set it live with \`/dashboard url base_url:http://YOUR_WISPBYTE_HOST:PORT\` (or set \`DASHBOARD_URL\` in your host Environment tab).`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    if (!isAdmin) {
+      return interaction.reply({
+        content: '🔒 Only an **Administrator** can set the Web Dashboard base URL.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    let validated;
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('Must start with http:// or https://');
+      validated = `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`;
+    } catch (e) {
+      return interaction.reply({
+        content: `⚠️ Invalid URL: \`${e.message}\`. Example: \`http://node1.wispbyte.com:25565\` or \`https://bot.example.com\`.`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    dbSetConfig('dashboard_base_url', validated);
+    reloadRuntimeConfig();
+    addAuditLog(interaction.guildId, 'config', interaction.user.tag, 'dashboard_base_url', '', validated, 'Updated Web Dashboard URL');
+    return interaction.reply({
+      content: `✅ Saved Web Dashboard URL: \`${validated}/dashboard\`\nNow run \`/dashboard open\` to get your 1-tap magic login link!`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (sub === 'sessions') {
+    if (!isAdmin) {
+      return interaction.reply({
+        content: '🔒 Only an **Administrator** can manage active Web Dashboard sessions.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    pruneDashboardAuthStores();
+    const revokeAll = Boolean(interaction.options.getBoolean('revoke_all'));
+    if (revokeAll) {
+      const count = dashboardSessions.size + dashboardMagicTokens.size;
+      dashboardSessions.clear();
+      dashboardMagicTokens.clear();
+      addAuditLog(interaction.guildId, 'config', interaction.user.tag, 'web-dashboard', `${count} active`, '0 active', 'Revoked all Web Dashboard sessions');
+      return interaction.reply({
+        content: `🔒 Signed out all active Web Dashboard sessions & invalidated pending login links (**${count}** cleared).`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    const list = [...dashboardSessions.values()];
+    if (list.length === 0) {
+      return interaction.reply({ content: 'ℹ️ No active Web Dashboard browser sessions right now.', flags: MessageFlags.Ephemeral });
+    }
+    const lines = list.map(
+      (s) => `• **${s.userTag}** (${s.isAdmin ? 'Admin' : 'Staff'}) — ${s.guildName} • expires <t:${Math.floor(s.expiresAtMs / 1000)}:R>`
+    );
+    return interaction.reply({
+      content: `🌐 **Active Web Dashboard Sessions (${list.length}):**\n${lines.join('\n')}\n-# Run \`/dashboard sessions revoke_all:True\` to sign everyone out.`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  // sub === 'open'
+  const token = createDashboardMagicToken({
+    userId: interaction.user.id,
+    userTag: interaction.user.tag,
+    guildId: interaction.guildId,
+    guildName: interaction.guild ? interaction.guild.name : 'Server',
+    isAdmin,
+  });
+  const loginPath = `/dashboard/login?token=${token}`;
+  const baseUrl = runtime.dashboardBaseUrl;
+
+  if (baseUrl) {
+    const fullUrl = `${baseUrl}${loginPath}`;
+    const btnRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setLabel('Open Web Dashboard').setStyle(ButtonStyle.Link).setURL(fullUrl).setEmoji('🌐')
+    );
+    return interaction.reply({
+      content:
+        `🌐 **Your Private ${BOT_NAME} Web Dashboard Link is Ready**\n` +
+        `• **Access Level:** **${isAdmin ? 'Administrator (Full Toggle & Settings Control)' : 'Staff (FAQs, Quick Fixes, Playbook, Logs & Sync)'}**\n` +
+        `• **Security:** Single-use magic link — expires in **15 minutes** (browser session lasts 6 hours). Do not share this link.\n` +
+        `-# API keys & \`/selfedit\` stay strictly inside Discord.`,
+      components: [btnRow],
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  return interaction.reply({
+    content:
+      `🌐 **Web Dashboard is Running on Port \`${PORT}\`!**\n` +
+      `Set your public server address once so I can give you a 1-tap button:\n` +
+      `\`/dashboard url base_url:http://YOUR_SERVER_ADDRESS:${PORT}\`\n` +
+      `*(On Wispbyte: check **Console → Server Info → Address** and make sure \`PORT\` matches that port number.)*\n\n` +
+      `**Or append this single-use login path directly to your server address (valid 15m):**\n` +
+      `\`${loginPath}\``,
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
 const HELP_COMMANDS = {
   help: {
     category: 'admin',
@@ -14191,6 +15736,18 @@ const HELP_COMMANDS = {
       '`public` *(optional, default False)* — Post visibly in the channel instead of privately.',
     ],
     example: '/help command:/config',
+  },
+  dashboard: {
+    category: 'admin',
+    perm: 'Staff / Admin',
+    usage: '/dashboard open | url [base_url] | sessions [revoke_all]',
+    summary: 'Opens the built-in dark-mode Web Control Dashboard via a single-use 15-minute magic login link to toggle settings, edit FAQs, Quick Fixes & skills.md, view quota, open bugs & audit logs from your browser.',
+    options: [
+      '`open` — Generate a private 15-min single-use login link (Staff/Admin).',
+      '`url [base_url]` — Set or view your server\'s public `http(s)://host:port` URL (Admin).',
+      '`sessions [revoke_all]` — List active browser sessions or sign everyone out immediately (Admin).',
+    ],
+    example: '/dashboard open',
   },
   ping: {
     category: 'admin',
@@ -14683,6 +16240,7 @@ function buildHelpCategoryEmbed(category) {
           '• **`/backup [include_salt] [post_to_log]`** *(Admin)* — Creates a verified, WAL-safe SQLite snapshot (`VACUUM INTO` + `integrity_check`) plus `.bot-secret.salt` & `skills.md`.',
           '• **`/quota [refresh]`** *(Staff)* — Live remaining requests, tokens, cooldowns & GitHub API budget.',
           '• **`/cancel [all]`** *(Staff)* — Immediately stops a running summary, audit, or `@mention` Q&A.',
+          '• **`/dashboard open|url|sessions`** *(Staff / Admin)* — Built-in dark-mode Web Control Dashboard with 1-tap magic login links to manage toggles, FAQs, Quick Fixes, `skills.md`, quota & logs in your browser.',
           '• **`/ping`** *(Everyone)* — Latency, active AI failover chain, RAM, active jobs, SQLite counts & `skills.md` status.',
           '• **`/help [command] [public]`** *(Everyone)* — This interactive guide or a deep-dive on any command.',
         ].join('\n\n')
@@ -26339,6 +27897,7 @@ if (!DISCORD_TOKEN) {
       }
       pruneExpiredNlActions();
       pruneExpiredSelfEdits();
+      pruneDashboardAuthStores();
     } catch (_) {}
   }, 30 * 60 * 1000).unref();
 
