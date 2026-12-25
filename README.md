@@ -2,7 +2,9 @@
   <img src="assets/devhelper-icon.png" alt="DevHelper Icon" width="110" />
 </p>
 
-# DevHelper (`<!-- AUTO:VERSION:START -->v12.27.0<!-- AUTO:VERSION:END -->`)
+<!-- AUTO:VERSION:START -->
+# DevHelper (`v12.27.0`)
+<!-- AUTO:VERSION:END -->
 
 [![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Discord.js v14](https://img.shields.io/badge/Discord.js-v14-5865F2?logo=discord&logoColor=white)](https://discord.js.org/)

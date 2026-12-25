@@ -66,7 +66,7 @@ const toggleRows = [
   toggles.map((t) => `\`${t.key}\``).join(' • '),
 ].join('\n');
 
-readme = replaceInline(readme, 'VERSION', `v${version}`);
+readme = replaceBlock(readme, 'VERSION', `# DevHelper (\`v${version}\`)`);
 readme = replaceBlock(readme, 'COMMANDS', cmdRows);
 readme = replaceBlock(readme, 'TOGGLES', toggleRows);
 
