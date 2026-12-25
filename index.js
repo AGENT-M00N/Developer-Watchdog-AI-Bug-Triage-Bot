@@ -125,7 +125,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.26.0';
+const BOT_VERSION = '12.27.0';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -134,10 +134,15 @@ const DISCORD_TOKEN = envClean(process.env.DISCORD_TOKEN);
 const BOT_SECRET_KEY = envClean(process.env.BOT_SECRET_KEY);
 const STATUS_SECRET = envClean(process.env.STATUS_SECRET);
 const DASHBOARD_URL_ENV = envClean(process.env.DASHBOARD_URL).replace(/\/+$/, '');
+const ALLOWED_GUILD_IDS = envClean(process.env.ALLOWED_GUILD_IDS)
+  .split(',')
+  .map((s) => s.trim())
+  .filter((s) => /^\d{15,22}$/.test(s));
 const PORT = process.env.PORT || 3000;
 
 const DB_PATH = path.join(__dirname, 'bot-memory.db');
 const SALT_PATH = path.join(__dirname, '.bot-secret.salt');
+const KEYFILE_PATH = path.join(__dirname, '.bot-secret.key');
 const REPO_CACHE_DIR = path.join(__dirname, 'repo-cache');
 const SKILLS_PATH = path.join(__dirname, 'skills.md');
 const MAX_SKILLS_FILE_BYTES = 24 * 1024;
@@ -250,7 +255,7 @@ const COMPACT_CODE_CHARS = 14000;
 const MAX_QA_DEEP_THREADS = 3;
 const BG_TRIAGE_DEBOUNCE_MS = 20 * 1000;
 const BG_UPDATE_DEBOUNCE_MS = 60 * 1000;
-const ASSIST_FOLLOWUP_DEBOUNCE_MS = 8 * 1000; // wait 25s for OP to finish typing/uploading screenshots
+const ASSIST_FOLLOWUP_DEBOUNCE_MS = 25 * 1000; // wait 25s for OP to finish typing/uploading screenshots
 const ASSIST_MAX_TURNS = 3; // max assistant follow-up replies per thread (prevents loops/spam)
 const DEFAULT_STICKY_QUIET_SEC = 60; // wait 60s of quiet chat before sliding sticky poll to bottom
 const DEFAULT_STICKY_COOLDOWN_SEC = 300; // minimum 5 min cooldown between sticky poll reposts per thread
@@ -368,6 +373,15 @@ const runtime = {
   discordToGithubCommentsEnabled: false, // opt-in auto-push of staff/OP replies in linked threads to GitHub issues
   discordToGithubStatusEnabled: false, // opt-in auto-close/reopen linked GitHub issues when Discord thread tags change
   dashboardBaseUrl: DASHBOARD_URL_ENV, // public http(s)://host:port for /dashboard magic login links
+  generalAiPrefilterEnabled: true, // zero-AI pre-filter before calling AI in normal chat channels (saves quota)
+  aiCustomQuickfixEnabled: false, // false = AI-invented quick fixes require 1-tap staff approval (blocks prompt-injection pins)
+  dbRetentionDays: 60, // weekly auto-prune of old audit_logs, team_activity & vision cache (0 = keep forever)
+  bugForumByGuild: {}, // guildId -> preferred #bug-reports forum channel ID
+  suggestionForumByGuild: {}, // guildId -> preferred #suggestions forum channel ID
+  chatMonitorChannelsByGuild: {}, // guildId -> [channelId, ...] (empty = all eligible non-excluded/non-ticket text channels)
+  ticketBugEnabled: false, // track bug-report ticket channels under a category or matching channel-name keywords
+  ticketCategoryByGuild: {}, // guildId -> category channel ID for bug tickets
+  ticketKeywordsByGuild: {}, // guildId -> ['bug-', 'ticket-bug', ...] channel name keywords
   permalinkPreviewEnabled: true, // auto-preview GitHub #L14-L32 code links with syntax highlighting
   botOwnerIds: [], // Discord user IDs allowed to run /selfedit (from BOT_OWNER_ID env or /selfedit setup)
   botOwnerFromEnv: false, // true when BOT_OWNER_ID env var locks owner immutably
@@ -459,6 +473,8 @@ const dashboardSessions = new Map(); // sessionId -> { userId, userTag, guildId,
 let lastDashboardSyncActionMs = 0;
 const pushedDiscordToGhMsgs = new Map(); // discordMsgId -> pushedAtMs (deduplicates Discord->GitHub comment pushes)
 const pendingSelfEdits = new Map(); // editId -> staged GitHub self-edit awaiting owner confirmation
+const pendingAiQuickFixes = new Map(); // approvalId -> { guildId, threadId, title, steps, createdAtMs }
+const chatChannelStats = new Map(); // channelId -> { guildId, channelName, prefilterPassed, prefilterSkipped, faqHits, bugOffers, lastAtMs }
 const opQaUserCooldowns = new Map(); // threadId:userId -> lastMs
 const opQaCapNoticeCd = new Map(); // threadId:userId -> lastMs
 const githubEtags = new Map(); // "type:repo" -> etag string
@@ -581,16 +597,39 @@ function getSaltBytes() {
   return salt;
 }
 
+let autoLocalSecretWarned = false;
+
+function getOrCreateLocalKeySeed() {
+  try {
+    if (fs.existsSync(KEYFILE_PATH)) {
+      const existing = fs.readFileSync(KEYFILE_PATH, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+  } catch (_) {}
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(KEYFILE_PATH, generated, { mode: 0o600 });
+  } catch (_) {}
+  if (!autoLocalSecretWarned) {
+    autoLocalSecretWarned = true;
+    console.warn(
+      new Date().toISOString(),
+      '[SECURITY WARN] BOT_SECRET_KEY env var is not set — auto-generated a local .bot-secret.key file (mode 0600). Set BOT_SECRET_KEY in .env for portable backups.'
+    );
+  }
+  return generated;
+}
+
 function getEncryptionKey() {
   if (derivedEncKey) return derivedEncKey;
   const salt = getSaltBytes();
-  const secretSeed = BOT_SECRET_KEY || DISCORD_TOKEN || 'devhelper-fallback-seed';
+  const secretSeed = BOT_SECRET_KEY || getOrCreateLocalKeySeed();
   derivedEncKey = crypto.scryptSync(secretSeed, salt, 32);
   return derivedEncKey;
 }
 
 function getLegacyTokenEncryptionKey() {
-  if (!BOT_SECRET_KEY || !DISCORD_TOKEN || BOT_SECRET_KEY === DISCORD_TOKEN) return null;
+  if (!DISCORD_TOKEN || BOT_SECRET_KEY === DISCORD_TOKEN) return null;
   if (derivedLegacyTokenKey) return derivedLegacyTokenKey;
   derivedLegacyTokenKey = crypto.scryptSync(DISCORD_TOKEN, getSaltBytes(), 32);
   return derivedLegacyTokenKey;
@@ -1237,17 +1276,24 @@ function reloadRuntimeConfig() {
   runtime.discordToGithubCommentsEnabled = dbGetConfig('discord_to_github_comments_enabled', 'false') === 'true';
   runtime.discordToGithubStatusEnabled = dbGetConfig('discord_to_github_status_enabled', 'false') === 'true';
   runtime.dashboardBaseUrl = (envClean(dbGetConfig('dashboard_base_url', '')) || DASHBOARD_URL_ENV).replace(/\/+$/, '');
+  runtime.generalAiPrefilterEnabled = dbGetConfig('general_ai_prefilter_enabled', 'true') !== 'false';
+  runtime.aiCustomQuickfixEnabled = dbGetConfig('ai_custom_quickfix_enabled', 'false') === 'true';
+  const rawRetDays = Number(dbGetConfig('db_retention_days', '60'));
+  runtime.dbRetentionDays = Number.isFinite(rawRetDays) ? Math.max(0, Math.min(365, Math.round(rawRetDays))) : 60;
+  runtime.bugForumByGuild = dbGetJsonConfig('bug_forums', {});
+  runtime.suggestionForumByGuild = dbGetJsonConfig('suggestion_forums', {});
+  runtime.chatMonitorChannelsByGuild = dbGetJsonConfig('chat_monitor_channels', {});
+  runtime.ticketBugEnabled = dbGetConfig('ticket_bug_enabled', 'false') === 'true';
+  runtime.ticketCategoryByGuild = dbGetJsonConfig('ticket_categories', {});
+  runtime.ticketKeywordsByGuild = dbGetJsonConfig('ticket_keywords', {});
 
+  // Security hardening: BOT_OWNER_ID must come from host environment (.env), never claimed via Discord
   const envOwnerIds = envClean(process.env.BOT_OWNER_ID)
     .split(',')
     .map((s) => s.trim())
     .filter((s) => /^\d{15,22}$/.test(s));
-  const dbOwnerIds = envClean(dbGetConfig('bot_owner_id', ''))
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => /^\d{15,22}$/.test(s));
   runtime.botOwnerFromEnv = envOwnerIds.length > 0;
-  runtime.botOwnerIds = envOwnerIds.length > 0 ? envOwnerIds : dbOwnerIds;
+  runtime.botOwnerIds = envOwnerIds;
 
   runtime.botGithubRepo = envClean(dbGetConfig('bot_github_repo', '')) || envClean(process.env.BOT_GITHUB_REPO);
   runtime.botGithubBranch = envClean(dbGetConfig('bot_github_branch', '')) || envClean(process.env.BOT_GITHUB_BRANCH) || 'main';
@@ -1698,7 +1744,8 @@ function computeQuotaDashboard() {
     ...(runtime.ai ? ['gemini'] : []),
   ];
   const providers = [];
-  let totalRemainingPctSum = 0;
+  let totalRpdCap = 0;
+  let totalRemWeighted = 0;
 
   for (const name of activeNames) {
     const lim = PROVIDER_LIMITS[name] || { rpm: 20, rpd: 500, tpm: 100000, tpd: 1000000, label: name };
@@ -1724,7 +1771,8 @@ function computeQuotaDashboard() {
     if (allCooled || remReqDaily <= 0) badge = `🔴 Cooldown${maxCooldownSec ? ` (${maxCooldownSec}s)` : ''}`;
     else if (remPctDaily < 20 || remRpmPct < 20) badge = '🟡 Low — slow down';
 
-    totalRemainingPctSum += allCooled ? 0 : remPctDaily;
+    totalRpdCap += rpdCap;
+    totalRemWeighted += allCooled ? 0 : remReqDaily;
 
     providers.push({
       name,
@@ -1746,7 +1794,7 @@ function computeQuotaDashboard() {
     });
   }
 
-  const overallHeadroomPct = providers.length > 0 ? Math.round(totalRemainingPctSum / providers.length) : 0;
+  const overallHeadroomPct = totalRpdCap > 0 ? Math.max(0, Math.min(100, Math.round((totalRemWeighted / totalRpdCap) * 100))) : 0;
   const bgPaused = overallHeadroomPct < runtime.bgBudgetReservePct;
   const lowWarning = overallHeadroomPct < 20;
 
@@ -2028,10 +2076,176 @@ function isThreadPinned(thread) {
   return false;
 }
 
+function getTicketKeywordsForGuild(guildId) {
+  const raw = runtime.ticketKeywordsByGuild[String(guildId || '')];
+  if (Array.isArray(raw)) {
+    return raw.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    return raw
+      .split(',')
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function isTicketBugChannel(channel) {
+  if (!runtime.ticketBugEnabled || !channel || !channel.guildId) return false;
+  if (channel.isThread && channel.isThread()) return false;
+  if (channel.type !== ChannelType.GuildText) return false;
+  if (isChannelInExcludedForum(channel)) return false;
+
+  const gid = String(channel.guildId);
+  const catId = String(runtime.ticketCategoryByGuild[gid] || '').trim();
+  const keywords = getTicketKeywordsForGuild(gid);
+  if (!catId && keywords.length === 0) return false;
+
+  const inCategory = Boolean(catId && channel.parentId && String(channel.parentId) === catId);
+  const nameLow = String(channel.name || '').toLowerCase();
+  const matchesKw = keywords.length > 0 && keywords.some((kw) => nameLow.includes(kw));
+
+  if (catId && keywords.length > 0) return inCategory && matchesKw;
+  if (catId) return inCategory;
+  return matchesKw;
+}
+
+function isTrackableBugContainer(channel) {
+  if (!channel) return false;
+  if (channel.isThread && channel.isThread()) return true;
+  return isTicketBugChannel(channel);
+}
+
+async function indexTicketBugChannel(channel, isNew = false) {
+  if (!db || isShuttingDown || !isTicketBugChannel(channel)) return false;
+  const guild = channel.guild;
+  const catName = channel.parent ? channel.parent.name : 'tickets';
+  const existing = dbGetThread(channel.id);
+
+  let starterText = existing?.starter_text || '';
+  let authorId = existing?.author_id || null;
+  let authorName = existing?.author_name || null;
+
+  try {
+    const msgs = await channel.messages.fetch({ limit: 8 }).catch(() => null);
+    if (msgs && msgs.size > 0) {
+      const oldestFirst = [...msgs.values()].sort((a, b) => (a.createdTimestamp || 0) - (b.createdTimestamp || 0));
+      const firstHuman = oldestFirst.find((m) => !m.author?.bot && !m.system && (m.cleanContent || m.attachments?.size));
+      const firstAny = firstHuman || oldestFirst.find((m) => !m.system);
+      if (firstAny) {
+        const text = (firstAny.cleanContent || '').trim() || extractEmbedText(firstAny.embeds || []);
+        if (text) starterText = text.replace(/\s+/g, ' ').trim().slice(0, 1500);
+        if (firstHuman) {
+          authorId = firstHuman.author.id;
+          authorName = firstHuman.member?.displayName || firstHuman.author.globalName || firstHuman.author.username;
+        }
+      }
+    }
+  } catch (_) {}
+
+  dbUpsertThread({
+    thread_id: channel.id,
+    guild_id: guild.id,
+    forum_id: channel.parentId || channel.id,
+    forum_name: `ticket:${catName}`,
+    forum_kind: 'bug',
+    title: channel.name,
+    author_id: authorId,
+    author_name: authorName,
+    created_at_ms: channel.createdTimestamp || Date.now(),
+    last_activity_ms: Date.now(),
+    archived: false,
+    pinned: false,
+    applied_tags: ['TICKET', 'BUG'],
+    is_legacy: isNew ? false : existing ? Boolean(existing.is_legacy) : false,
+    starter_text: starterText,
+  });
+  return true;
+}
+
+function getChatMonitorChannelsForGuild(guildId) {
+  const arr = runtime.chatMonitorChannelsByGuild[String(guildId || '')];
+  if (!Array.isArray(arr)) return [];
+  return [...new Set(arr.map((id) => String(id || '').trim()).filter((id) => /^\d{15,22}$/.test(id)))];
+}
+
+function recordChatChannelStat(channel, field) {
+  if (!channel || !channel.id) return;
+  const chId = String(channel.id);
+  let rec = chatChannelStats.get(chId);
+  if (!rec) {
+    rec = {
+      channelId: chId,
+      guildId: String(channel.guildId || ''),
+      channelName: String(channel.name || chId),
+      prefilterPassed: 0,
+      prefilterSkipped: 0,
+      faqHits: 0,
+      bugOffers: 0,
+      lastAtMs: Date.now(),
+    };
+    chatChannelStats.set(chId, rec);
+  }
+  rec.channelName = String(channel.name || rec.channelName);
+  if (field && typeof rec[field] === 'number') rec[field] += 1;
+  rec.lastAtMs = Date.now();
+}
+
+const GENERAL_PREFILTER_CUE_RE =
+  /(\?|\b(how|where|why|what|when|can\s+i|does\s+it|is\s+there|anyone|help|error|bug|crash|crashes|crashing|freeze|frozen|stuck|broken|not\s+working|doesn'?t\s+work|cant|can'?t|unable|failed|fail|issue|glitch|problem|fix|download|install|update|apk|login|sign\s*in|logout|logged\s+out|version|release|link|github|playback|audio|skip|pause|stops|loading|blank|black\s+screen|cache|kaise|kaha|kyu|nahi\s+chal|kam\s+nahi|problem\s+aa)\b)/i;
+
+function passesGeneralChatAiPrefilter(guildId, rawText, hasMedia = false) {
+  if (hasMedia) return true;
+  const text = String(rawText || '').trim();
+  if (!text) return false;
+  if (CHAT_BUG_STACK_TRACE_RE.test(text)) return true;
+  if (GENERAL_PREFILTER_CUE_RE.test(text)) return true;
+
+  // Also pass if the message matches any configured FAQ keyword token for this server
+  try {
+    const low = text.toLowerCase();
+    const activeFaqs = dbGetFaqs(guildId, true);
+    for (const f of activeFaqs) {
+      const groups = Array.isArray(f.match_groups) ? f.match_groups : [];
+      for (const rule of groups) {
+        if (!Array.isArray(rule) || rule.length === 0) continue;
+        for (const group of rule) {
+          for (const syn of String(group).split('|')) {
+            const clean = syn.trim().toLowerCase();
+            if (clean.length >= 3 && low.includes(clean)) return true;
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  return false;
+}
+
 function getThreadTagInfo(thread) {
   if (!thread || !thread.isThread()) {
+    if (thread && isTicketBugChannel(thread)) {
+      const catName = thread.parent ? thread.parent.name : 'tickets';
+      return {
+        isForumPost: false,
+        isTicketChannel: true,
+        forumId: thread.parentId || thread.id,
+        forumName: `ticket:${catName}`,
+        forumKind: 'bug',
+        forumApp: 'auto',
+        forumImportance: 'normal',
+        forumNotes: '',
+        appliedTags: ['TICKET', 'BUG'],
+        availableTags: [],
+        availableTagObjects: [],
+        pinned: false,
+        forumExcluded: false,
+        isExcluded: false,
+      };
+    }
     return {
       isForumPost: false,
+      isTicketChannel: false,
       forumName: null,
       forumKind: 'other',
       appliedTags: [],
@@ -2268,6 +2482,12 @@ function dbUpsertThread(data) {
     updated_at_ms: Date.now(),
   };
 
+  let inTx = false;
+  try {
+    db.exec('BEGIN');
+    inTx = true;
+  } catch (_) {}
+  try {
   db.prepare(
     `INSERT INTO threads (
       thread_id, guild_id, forum_id, forum_name, forum_kind, title, author_id, author_name,
@@ -2356,6 +2576,15 @@ function dbUpsertThread(data) {
       );
     } catch (_) {}
   }
+  if (inTx) {
+    try { db.exec('COMMIT'); } catch (_) {}
+  }
+  } catch (txErr) {
+    if (inTx) {
+      try { db.exec('ROLLBACK'); } catch (_) {}
+    }
+    throw txErr;
+  }
 }
 
 function dbDeleteThread(threadId) {
@@ -2378,10 +2607,22 @@ function recomputeAllThreadExclusions() {
   if (!db) return;
   const rows = db.prepare('SELECT thread_id, pinned, applied_tags_json FROM threads').all();
   const stmt = db.prepare('UPDATE threads SET is_excluded = ? WHERE thread_id = ?');
-  for (const r of rows) {
-    const tags = safeJsonParse(r.applied_tags_json, []);
-    const excluded = r.pinned || hasExcludedTag(tags) ? 1 : 0;
-    stmt.run(excluded, r.thread_id);
+  let inTx = false;
+  try {
+    db.exec('BEGIN');
+    inTx = true;
+    for (const r of rows) {
+      const tags = safeJsonParse(r.applied_tags_json, []);
+      const excluded = r.pinned || hasExcludedTag(tags) ? 1 : 0;
+      stmt.run(excluded, r.thread_id);
+    }
+    db.exec('COMMIT');
+    inTx = false;
+  } catch (e) {
+    if (inTx) {
+      try { db.exec('ROLLBACK'); } catch (_) {}
+    }
+    throw e;
   }
 }
 
@@ -5144,9 +5385,10 @@ async function searchLocalRepos(repoChoice, searchText, mode = 'bug', maxTotalCh
     for (const relPath of relPaths) {
       throwIfAborted(signal);
       try {
-        const content = await fsp.readFile(safeFilePath(filesDir, relPath), 'utf8');
+        const fullPath = safeFilePath(filesDir, relPath);
+        const content = await fsp.readFile(fullPath, 'utf8');
         const score = scoreLocalFile(relPath, content.toLowerCase(), signals, mode);
-        if (score > 0) scored.push({ repo, branch: manifest.branch, path: relPath, score, content });
+        if (score > 0) scored.push({ repo, branch: manifest.branch, path: relPath, fullPath, score });
       } catch (_) {}
     }
   }
@@ -5158,7 +5400,13 @@ async function searchLocalRepos(repoChoice, searchText, mode = 'bug', maxTotalCh
   let budget = maxTotalChars;
   for (const item of picked) {
     if (budget <= 500) break;
-    const formatted = formatCodeWithRealLines(item.content, signals, Math.min(MAX_SINGLE_CODE_FILE_CHARS, budget));
+    let rawContent = '';
+    try {
+      rawContent = await fsp.readFile(item.fullPath, 'utf8');
+    } catch (_) {
+      continue;
+    }
+    const formatted = formatCodeWithRealLines(rawContent, signals, Math.min(MAX_SINGLE_CODE_FILE_CHARS, budget));
     budget -= formatted.length;
     blocks.push(`=== REPO: ${item.repo} | FILE: ${item.path} (branch: ${item.branch}) ===\n${formatted}`);
   }
@@ -7124,16 +7372,61 @@ async function runBackgroundTriage(threadId, isNewThread = false) {
         }).catch(() => null);
         postedQuickFix = Boolean(sentQf);
       } else {
-        const aiQfSteps = String(data.quick_fix_steps || '').trim();
-        const aiQfTitle = String(data.quick_fix_title || '').trim();
-        if (aiFixable && aiQfConf === 'high' && aiQfSteps.length >= 25) {
-          const sentQf = await postAndPinQuickFixCard(thread, {
-            id: 'ai',
-            title: aiQfTitle || 'Possible Quick Fix to Try',
-            steps: aiQfSteps,
-            sourceLabel: 'Suggested Quick Fix',
-          }).catch(() => null);
-          postedQuickFix = Boolean(sentQf);
+        const rawAiSteps = String(data.quick_fix_steps || '').trim();
+        const rawAiTitle = String(data.quick_fix_title || '').trim();
+        // Strip URLs / Discord invite links from AI-invented custom workarounds (anti-phishing / prompt-injection guard)
+        const safeAiSteps = rawAiSteps
+          .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/gi, '$1')
+          .replace(/https?:\/\/\S+/gi, '[link removed]')
+          .replace(/\b(?:discord\.gg|discord\.com\/invite)\/\S+/gi, '[invite removed]')
+          .trim();
+        const safeAiTitle = (rawAiTitle || 'Possible Quick Fix to Try')
+          .replace(/https?:\/\/\S+/gi, '')
+          .trim();
+        if (aiFixable && aiQfConf === 'high' && safeAiSteps.length >= 25) {
+          if (runtime.aiCustomQuickfixEnabled) {
+            const sentQf = await postAndPinQuickFixCard(thread, {
+              id: 'ai',
+              title: safeAiTitle,
+              steps: safeAiSteps,
+              sourceLabel: 'Suggested Quick Fix (links stripped)',
+            }).catch(() => null);
+            postedQuickFix = Boolean(sentQf);
+          } else {
+            // Safe default: ask staff to approve AI-invented custom quick fixes in 1 tap instead of auto-pinning untrusted AI text
+            const approvalId = crypto.randomBytes(6).toString('hex');
+            pendingAiQuickFixes.set(approvalId, {
+              guildId: thread.guildId,
+              threadId: thread.id,
+              title: safeAiTitle.slice(0, 140),
+              steps: safeAiSteps.slice(0, 1800),
+              createdAtMs: Date.now(),
+            });
+            const qfEmbed = new EmbedBuilder()
+              .setColor(0x1abc9c)
+              .setTitle(`🛠️ Staff Approval: Suggested Quick Fix`)
+              .setDescription(
+                `**Thread:** <#${thread.id}> (**${truncate(thread.name, 90)}**)\n` +
+                  `**Title:** ${truncate(safeAiTitle, 120)}\n\n` +
+                  `${truncate(safeAiSteps, 1200)}`
+              )
+              .setFooter({ text: 'AI-invented Quick Fix • Blocked from auto-pinning for safety (toggle ai_custom_quickfix to change)' })
+              .setTimestamp();
+            const qfRow = new ActionRowBuilder().addComponents(
+              new ButtonBuilder()
+                .setCustomId(`qf_ai_approve:${approvalId}`)
+                .setLabel('Approve & Pin Quick Fix')
+                .setStyle(ButtonStyle.Success)
+                .setEmoji('✅'),
+              new ButtonBuilder()
+                .setCustomId(`qf_ai_reject:${approvalId}`)
+                .setLabel('Ignore')
+                .setStyle(ButtonStyle.Secondary)
+                .setEmoji('❌')
+            );
+            await sendToConfirmChannel(thread.guild, '', [qfEmbed], [qfRow]).catch(() => {});
+            log(`[QUICK-FIX SAFETY] Sent AI-invented quick fix for #${thread.name} to staff approval queue`);
+          }
         }
       }
     }
@@ -7435,7 +7728,7 @@ async function runAutoSummaryRefresh(threadId, opts = {}) {
   const row = dbGetThread(thread.id);
   if (!row || !row.summary_msg_id) return false;
   if (!opts.forcePass && (row.summary_refresh_count || 0) >= SUMMARY_MAX_AUTO_REFRESHES) return false;
-  if (activeJobs.has(thread.id) || activeJobs.size >= MAX_CONCURRENT_JOBS) return false;
+  if (activeJobs.has(thread.id) || activeJobs.size >= Math.max(1, MAX_CONCURRENT_JOBS - 1)) return false;
   if (!hasBackgroundBudget()) return false;
 
   const existingSummaryMsg = await thread.messages.fetch(row.summary_msg_id).catch(() => null);
@@ -7756,6 +8049,21 @@ async function mergeThreadsWorkflow(dupThread, origThread, actorUser, lockDuplic
 function findBestForumForKind(guild, kind = 'bug', detectedApp = 'unknown') {
   if (!guild) return null;
   const me = guild.members.me;
+
+  // Respect explicit forum channel chosen in /dashboard or /config first!
+  const preferredMap = kind === 'suggestion' ? runtime.suggestionForumByGuild : runtime.bugForumByGuild;
+  const preferredId = String(preferredMap[guild.id] || '').trim();
+  if (preferredId) {
+    const prefCh = guild.channels.cache.get(preferredId);
+    if (prefCh && (prefCh.type === ChannelType.GuildForum || prefCh.type === ChannelType.GuildMedia) && !isChannelInExcludedForum(prefCh)) {
+      if (!me) return prefCh;
+      const p = prefCh.permissionsFor(me);
+      if (p && p.has(PermissionFlagsBits.ViewChannel) && p.has(PermissionFlagsBits.SendMessages)) {
+        return prefCh;
+      }
+    }
+  }
+
   const forums = [...guild.channels.cache.values()].filter((ch) => {
     if (!ch || (ch.type !== ChannelType.GuildForum && ch.type !== ChannelType.GuildMedia)) return false;
     if (isChannelInExcludedForum(ch)) return false;
@@ -8407,7 +8715,14 @@ async function evaluateGeneralChatMessageWithAi(message) {
   if (!db || !message || !message.guild || !message.channel) return false;
   if (!runtime.autoFaqEnabled && !runtime.chatBugOfferEnabled) return false;
   if (message.channel.isThread()) return false; // Never interrupt forum threads (/assist handles those)
+  if (isTicketBugChannel(message.channel)) return false; // Never run #general FAQ/pre-filter inside bug-report ticket channels
   if (isChannelInExcludedForum(message.channel) || isChannelSnoozed(message.channel.id)) return false;
+
+  // Respect explicit Chat Monitor Channels list if configured in /dashboard
+  const monitoredChs = getChatMonitorChannelsForGuild(message.guildId);
+  if (monitoredChs.length > 0 && !monitoredChs.includes(String(message.channel.id))) {
+    return false;
+  }
 
   const text = String(message.cleanContent || '').trim();
   const hasMedia = Boolean(message.attachments && message.attachments.size > 0);
@@ -8433,6 +8748,17 @@ async function evaluateGeneralChatMessageWithAi(message) {
 
   // Skip AI call completely if all eligible actions are on cooldown or filtered out (0 tokens!)
   if (!faqReady && !bugOfferReady) return false;
+
+  // Zero-AI Pre-Filter (default ON): skip casual small talk before spending an AI call, while counting stats per channel
+  if (runtime.generalAiPrefilterEnabled) {
+    if (!passesGeneralChatAiPrefilter(message.guildId, text, hasMedia)) {
+      recordChatChannelStat(message.channel, 'prefilterSkipped');
+      return false;
+    }
+    recordChatChannelStat(message.channel, 'prefilterPassed');
+  } else {
+    recordChatChannelStat(message.channel, 'prefilterPassed');
+  }
 
   // Busy-channel burst guard: evaluate at most 1 general-chat message every 6s per channel to protect fast-AI RPM
   const lastAiBurstMs = generalChatAiBurstCd.get(chId) || 0;
@@ -8498,6 +8824,7 @@ async function evaluateGeneralChatMessageWithAi(message) {
         matched.id
       );
     } catch (_) {}
+    recordChatChannelStat(message.channel, 'faqHits');
     log(`[AUTO-FAQ AI] Triggered "${matched.id}" in #${message.channel.name} for ${message.author.username} via ${res.provider}`);
     return true;
   }
@@ -8574,7 +8901,7 @@ async function evaluateGeneralChatMessageWithAi(message) {
         allowedMentions: { repliedUser: false },
       })
       .catch(() => null);
-    if (sentOffer) scheduleChatBugOfferAutoDelete(sentOffer);
+    if (sentOffer) { recordChatChannelStat(message.channel, 'bugOffers'); scheduleChatBugOfferAutoDelete(sentOffer); }
     log(
       `[CHAT BUG OFFER AI] Double-verified & offered 1-tap bug report in #${message.channel.name} for ${message.author.username} ` +
         `(stage1=${res.provider}, stage2=${verify.provider})`
@@ -11862,11 +12189,6 @@ function isAuthorizedStatusRequest(req) {
     supplied = authHeader.slice(7).trim();
   } else if (xHeader) {
     supplied = xHeader;
-  } else {
-    try {
-      const u = new URL(req.url || '/', 'http://localhost');
-      supplied = String(u.searchParams.get('secret') || '').trim();
-    } catch (_) {}
   }
   if (!supplied) return false;
   const a = Buffer.from(supplied, 'utf8');
@@ -11909,6 +12231,9 @@ const DASHBOARD_BOOL_SETTINGS = {
   deepwiki: { dbKey: 'deepwiki_enabled', get: () => runtime.deepwikiEnabled },
   auto_backup: { dbKey: 'auto_backup_enabled', get: () => runtime.autoBackupEnabled },
   auto_digest: { dbKey: 'auto_digest_enabled', get: () => runtime.autoDigestEnabled },
+  general_ai_prefilter: { dbKey: 'general_ai_prefilter_enabled', get: () => runtime.generalAiPrefilterEnabled },
+  ai_custom_quickfix: { dbKey: 'ai_custom_quickfix_enabled', get: () => runtime.aiCustomQuickfixEnabled },
+  ticket_bug_tracking: { dbKey: 'ticket_bug_enabled', get: () => runtime.ticketBugEnabled },
 };
 
 const DASHBOARD_INT_SETTINGS = {
@@ -11921,6 +12246,7 @@ const DASHBOARD_INT_SETTINGS = {
   sticky_cooldown_sec: { dbKey: 'sticky_cooldown_sec', min: 30, max: 3600, get: () => runtime.stickyCooldownSec },
   faq_channel_cooldown_sec: { dbKey: 'faq_channel_cooldown_sec', min: 15, max: 3600, get: () => runtime.faqChannelCooldownSec },
   faq_default_cooldown_sec: { dbKey: 'faq_default_cooldown_sec', min: 30, max: 7200, get: () => runtime.faqDefaultCooldownSec },
+  db_retention_days: { dbKey: 'db_retention_days', min: 0, max: 365, get: () => runtime.dbRetentionDays },
 };
 
 function pruneDashboardAuthStores() {
@@ -12138,6 +12464,22 @@ function buildDashboardBootstrapPayload(sess) {
         .map((ch) => ({ id: ch.id, name: ch.name }))
     : [];
 
+  const forumChannels = guild
+    ? [...guild.channels.cache.values()]
+        .filter((ch) => ch && (ch.type === ChannelType.GuildForum || ch.type === ChannelType.GuildMedia))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 80)
+        .map((ch) => ({ id: ch.id, name: ch.name }))
+    : [];
+
+  const categoryChannels = guild
+    ? [...guild.channels.cache.values()]
+        .filter((ch) => ch && ch.type === ChannelType.GuildCategory)
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 80)
+        .map((ch) => ({ id: ch.id, name: ch.name }))
+    : [];
+
   const roles = guild
     ? [...guild.roles.cache.values()]
         .filter((r) => r && r.id !== guild.id && !r.managed)
@@ -12145,6 +12487,11 @@ function buildDashboardBootstrapPayload(sess) {
         .slice(0, 100)
         .map((r) => ({ id: r.id, name: r.name }))
     : [];
+
+  const guildChatStats = [...chatChannelStats.values()]
+    .filter((s) => s.guildId === String(guildId))
+    .sort((a, b) => (b.prefilterPassed + b.prefilterSkipped) - (a.prefilterPassed + a.prefilterSkipped))
+    .slice(0, 20);
 
   const bools = {};
   for (const [k, def] of Object.entries(DASHBOARD_BOOL_SETTINGS)) {
@@ -12189,10 +12536,19 @@ function buildDashboardBootstrapPayload(sess) {
         confirm_channel: runtime.confirmChannelByGuild[guildId] || '',
         log_channel: runtime.logChannelByGuild[guildId] || '',
         dev_notify_role: runtime.devNotifyRoleByGuild[guildId] || '',
+        bug_forum: runtime.bugForumByGuild[guildId] || '',
+        suggestion_forum: runtime.suggestionForumByGuild[guildId] || '',
+        ticket_category: runtime.ticketCategoryByGuild[guildId] || '',
+        ticket_keywords: getTicketKeywordsForGuild(guildId).join(', '),
+        chat_monitor_channels: getChatMonitorChannelsForGuild(guildId),
+        excluded_channels: runtime.excludedForums,
       },
     },
     guildChannels: textChannels,
+    guildForums: forumChannels,
+    guildCategories: categoryChannels,
     guildRoles: roles,
+    chatStats: guildChatStats,
     quota: dash,
     faqs,
     quickFixes,
@@ -12372,10 +12728,13 @@ const TOGGLE_GROUPS = [
   {
     title: '💬 Chat, FAQs, Quick Fixes & Polls',
     items: [
-      ['auto_faq', 'Auto-FAQ Responder (#general AI)', 'Answers repeat questions in #general with anti-flood cooldowns'],
+      ['general_ai_prefilter', 'Chat AI Pre-Filter (Zero-AI Gate)', 'Filters casual small talk before calling AI in chat channels (saves quota)'],
+      ['auto_faq', 'Auto-FAQ Responder (#general AI)', 'Answers repeat questions in monitored chat channels with cooldowns'],
       ['chat_bug_offer', '1-Tap Chat Bug Report Offer (#general AI)', '2-stage AI verified bug offer with open-issue check & auto-hide'],
       ['quick_fix', 'Auto Quick-Fix Suggestions', 'Matches saved Quick Fixes on new bug reports'],
       ['quick_fix_pin', 'Auto-Pin Quick-Fix Cards', 'Pins posted Quick-Fix cards at top of thread'],
+      ['ai_custom_quickfix', 'Auto-Pin AI-Invented Quick Fixes', 'OFF (safer): staff approve AI workarounds; ON: auto-pins with links stripped'],
+      ['ticket_bug_tracking', 'Track Bug-Report Ticket Channels', 'Tracks text ticket channels under Ticket Category / Keywords as bugs'],
       ['sticky_poll', 'Sticky Poll Bar (Me too / Notify / Devs)', 'Keeps interactive vote/notify bar at bottom of open threads'],
       ['stale_nudge', 'Stale Waiting-on-OP Nudges (48h / 7d)', 'Nudges silent OP after 48h & flags staff after 7d'],
     ]
@@ -12563,6 +12922,12 @@ function renderOverview() {
     '<div class="card"><h2>📌 Tracked Repos &amp; Snoozed Channels</h2>' +
       '<div class="row-sub" style="margin-bottom:10px"><strong>Tracked GitHub Repos:</strong> ' + (b.repos.length ? b.repos.map(function(r) { return '<span class="pill" style="margin-right:4px">' + esc(r) + '</span>'; }).join('') : 'None configured') + '</div>' +
       '<div class="row-sub" style="margin-bottom:12px"><strong>Security Note:</strong> API keys (<code>/config key-add</code>), DB backups (<code>/backup</code>), and <code>/selfedit</code> stay locked inside Discord.</div>' +
+      '<h2 style="margin-top:16px">📊 Chat Pre-Filter &amp; FAQ Channel Activity</h2>' +
+      (STATE.chatStats && STATE.chatStats.length
+        ? STATE.chatStats.map(function(st) {
+            return '<div class="row"><div><div class="row-title">#' + esc(st.channelName) + '</div><div class="row-sub">AI Passed: ' + st.prefilterPassed + ' • Skipped (0 AI): ' + st.prefilterSkipped + ' • FAQ Hits: ' + st.faqHits + ' • Bug Offers: ' + st.bugOffers + '</div></div></div>';
+          }).join('')
+        : '<div class="muted" style="font-size:13px">No chat pre-filter / FAQ traffic recorded since last restart.</div>') +
       '<h2 style="margin-top:16px">💤 Snoozed Channels</h2>' + snoozeHtml +
     '</div>' +
   '</div>';
@@ -12582,8 +12947,18 @@ function renderSettings() {
   }).join('');
 
   const chOpts = function(cur) {
-    return '<option value="">(None / Fallback)</option>' + STATE.guildChannels.map(function(c) {
+    return '<option value="">(None / Auto-Detect)</option>' + STATE.guildChannels.map(function(c) {
       return '<option value="' + esc(c.id) + '"' + (c.id === cur ? ' selected' : '') + '>#' + esc(c.name) + '</option>';
+    }).join('');
+  };
+  const forumOpts = function(cur) {
+    return '<option value="">(Auto-Detect Forum)</option>' + (STATE.guildForums || []).map(function(f) {
+      return '<option value="' + esc(f.id) + '"' + (f.id === cur ? ' selected' : '') + '>💬 #' + esc(f.name) + '</option>';
+    }).join('');
+  };
+  const catOpts = function(cur) {
+    return '<option value="">(Any Category — use keywords only)</option>' + (STATE.guildCategories || []).map(function(cat) {
+      return '<option value="' + esc(cat.id) + '"' + (cat.id === cur ? ' selected' : '') + '>📁 ' + esc(cat.name) + '</option>';
     }).join('');
   };
   const roleOpts = function(cur) {
@@ -12592,7 +12967,24 @@ function renderSettings() {
     }).join('');
   };
 
-  const advancedCard = '<div class="card" style="margin-top:14px"><h2>⚙️ Modes, Thresholds &amp; Server Channels</h2>' +
+  const monSet = new Set(s.channels.chat_monitor_channels || []);
+  const exclSet = new Set(s.channels.excluded_channels || []);
+  const monChecks = STATE.guildChannels.map(function(c) {
+    return '<label style="display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border:1px solid var(--border);border-radius:7px;font-size:12px;cursor:pointer">' +
+      '<input type="checkbox" class="mon-ch-cb" value="' + esc(c.id) + '"' + (monSet.has(c.id) ? ' checked' : '') + ' ' + dis + ' />#' + esc(c.name) + '</label>';
+  }).join('') || '<span class="muted">No text channels found.</span>';
+
+  const exclCandidates = [].concat(
+    (STATE.guildForums || []).map(function(f) { return { id: f.id, label: '💬 #' + f.name }; }),
+    (STATE.guildCategories || []).map(function(cat) { return { id: cat.id, label: '📁 ' + cat.name }; }),
+    STATE.guildChannels.map(function(c) { return { id: c.id, label: '#' + c.name }; })
+  );
+  const exclChecks = exclCandidates.map(function(c) {
+    return '<label style="display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border:1px solid var(--border);border-radius:7px;font-size:12px;cursor:pointer">' +
+      '<input type="checkbox" class="excl-ch-cb" value="' + esc(c.id) + '"' + (exclSet.has(c.id) ? ' checked' : '') + ' ' + dis + ' />' + esc(c.label) + '</label>';
+  }).join('') || '<span class="muted">No channels found.</span>';
+
+  const advancedCard = '<div class="card" style="margin-top:14px"><h2>⚙️ Modes, Thresholds, Channels, Forums &amp; Tickets</h2>' +
     '<div class="grid g2">' +
       '<div>' +
         '<div class="field"><label>Bug Intake Assistant Mode</label><select id="set_assist_mode" ' + dis + '>' +
@@ -12613,17 +13005,26 @@ function renderSettings() {
           '<div class="field"><label>Sticky Quiet (s)</label><input id="int_sticky_quiet_sec" type="number" min="15" max="600" value="' + s.ints.sticky_quiet_sec + '" ' + dis + '/></div>' +
           '<div class="field"><label>Sticky Min Msgs</label><input id="int_sticky_min_messages" type="number" min="1" max="30" value="' + s.ints.sticky_min_messages + '" ' + dis + '/></div>' +
           '<div class="field"><label>FAQ Ch CD (s)</label><input id="int_faq_channel_cooldown_sec" type="number" min="15" max="3600" value="' + s.ints.faq_channel_cooldown_sec + '" ' + dis + '/></div>' +
-          '<div class="field"><label>FAQ Item CD (s)</label><input id="int_faq_default_cooldown_sec" type="number" min="30" max="7200" value="' + s.ints.faq_default_cooldown_sec + '" ' + dis + '/></div>' +
+          '<div class="field"><label>Log Retention (d, 0=∞)</label><input id="int_db_retention_days" type="number" min="0" max="365" value="' + s.ints.db_retention_days + '" ' + dis + '/></div>' +
         '</div>' +
+        '<div class="field"><label>FAQ Per-Item Cooldown (s)</label><input id="int_faq_default_cooldown_sec" type="number" min="30" max="7200" value="' + s.ints.faq_default_cooldown_sec + '" ' + dis + '/></div>' +
       '</div>' +
       '<div>' +
-        '<div class="field"><label>Dev Alert Channel (Impact, CI, Auto-Drafts)</label><select id="ch_alert" ' + dis + '>' + chOpts(s.channels.alert_channel) + '</select></div>' +
-        '<div class="field"><label>Tag Confirmation Channel</label><select id="ch_confirm" ' + dis + '>' + chOpts(s.channels.confirm_channel) + '</select></div>' +
-        '<div class="field"><label>Staff Audit Log Channel</label><select id="ch_log" ' + dis + '>' + chOpts(s.channels.log_channel) + '</select></div>' +
-        '<div class="field"><label>Dev Notify Ping Role</label><select id="ch_role" ' + dis + '>' + roleOpts(s.channels.dev_notify_role) + '</select></div>' +
+        '<div class="field"><label>🐛 Primary Bug Reports Forum</label><select id="ch_bug_forum" ' + dis + '>' + forumOpts(s.channels.bug_forum) + '</select></div>' +
+        '<div class="field"><label>💡 Primary Suggestions Forum</label><select id="ch_sug_forum" ' + dis + '>' + forumOpts(s.channels.suggestion_forum) + '</select></div>' +
+        '<div class="field"><label>🎫 Bug Ticket Category (for Ticket-based bug reports)</label><select id="ch_ticket_cat" ' + dis + '>' + catOpts(s.channels.ticket_category) + '</select></div>' +
+        '<div class="field"><label>🎫 Bug Ticket Name Keywords (comma-separated, e.g. bug-, ticket-bug)</label><input id="ch_ticket_kw" type="text" value="' + esc(s.channels.ticket_keywords || '') + '" placeholder="bug-, ticket-bug, report-" ' + dis + '/></div>' +
+        '<div class="field"><label>🚨 Dev Alert Channel (Impact, CI, Auto-Drafts)</label><select id="ch_alert" ' + dis + '>' + chOpts(s.channels.alert_channel) + '</select></div>' +
+        '<div class="field"><label>🏷️ Tag Confirmation Channel</label><select id="ch_confirm" ' + dis + '>' + chOpts(s.channels.confirm_channel) + '</select></div>' +
+        '<div class="field"><label>📜 Staff Audit Log Channel</label><select id="ch_log" ' + dis + '>' + chOpts(s.channels.log_channel) + '</select></div>' +
+        '<div class="field"><label>🔔 Dev Notify Ping Role</label><select id="ch_role" ' + dis + '>' + roleOpts(s.channels.dev_notify_role) + '</select></div>' +
       '</div>' +
     '</div>' +
-    '<div class="flex" style="margin-top:8px"><button class="btn primary" data-action="saveAdvanced" ' + dis + '>💾 Save Modes, Thresholds &amp; Channels</button></div>' +
+    '<div class="field" style="margin-top:10px"><label>💬 AI Pre-Filter &amp; Auto-FAQ Monitored Chat Channels <span class="muted">(Leave ALL unchecked to watch every non-excluded, non-ticket text channel — or tick ONLY the channels you want like #general)</span></label>' +
+      '<div class="flex" style="max-height:130px;overflow-y:auto;padding:8px;background:var(--bg);border:1px solid var(--border);border-radius:8px">' + monChecks + '</div></div>' +
+    '<div class="field" style="margin-top:10px"><label>🚫 Excluded Channels, Forums &amp; Categories <span class="muted">(Bot completely ignores checked items)</span></label>' +
+      '<div class="flex" style="max-height:130px;overflow-y:auto;padding:8px;background:var(--bg);border:1px solid var(--border);border-radius:8px">' + exclChecks + '</div></div>' +
+    '<div class="flex" style="margin-top:10px"><button class="btn primary" data-action="saveAdvanced" ' + dis + '>💾 Save Modes, Thresholds, Channels &amp; Tickets</button></div>' +
   '</div>';
 
   return '<div class="grid g2">' + groupsHtml + '</div>' + advancedCard;
@@ -12653,12 +13054,19 @@ async function saveAdvancedSettings() {
       sticky_min_messages: Number(document.getElementById('int_sticky_min_messages').value),
       faq_channel_cooldown_sec: Number(document.getElementById('int_faq_channel_cooldown_sec').value),
       faq_default_cooldown_sec: Number(document.getElementById('int_faq_default_cooldown_sec').value),
+      db_retention_days: Number(document.getElementById('int_db_retention_days').value),
     },
     channels: {
       alert_channel: document.getElementById('ch_alert').value,
       confirm_channel: document.getElementById('ch_confirm').value,
       log_channel: document.getElementById('ch_log').value,
       dev_notify_role: document.getElementById('ch_role').value,
+      bug_forum: document.getElementById('ch_bug_forum').value,
+      suggestion_forum: document.getElementById('ch_sug_forum').value,
+      ticket_category: document.getElementById('ch_ticket_cat').value,
+      ticket_keywords: document.getElementById('ch_ticket_kw').value,
+      chat_monitor_channels: Array.from(document.querySelectorAll('.mon-ch-cb:checked')).map(function(el) { return el.value; }),
+      excluded_channels: Array.from(document.querySelectorAll('.excl-ch-cb:checked')).map(function(el) { return el.value; }),
     },
   };
   await saveSingleSetting(payload);
@@ -13095,10 +13503,48 @@ async function handleDashboardHttpRequest(req, res, parsedUrl) {
         updateGuildMap('confirm_channels', runtime.confirmChannelByGuild, body.channels.confirm_channel, 'confirm_ch');
         updateGuildMap('log_channels', runtime.logChannelByGuild, body.channels.log_channel, 'log_ch');
         updateGuildMap('dev_notify_roles', runtime.devNotifyRoleByGuild, body.channels.dev_notify_role, 'dev_role');
+        updateGuildMap('bug_forums', runtime.bugForumByGuild, body.channels.bug_forum, 'bug_forum');
+        updateGuildMap('suggestion_forums', runtime.suggestionForumByGuild, body.channels.suggestion_forum, 'sug_forum');
+        updateGuildMap('ticket_categories', runtime.ticketCategoryByGuild, body.channels.ticket_category, 'ticket_cat');
+
+        if (body.channels.ticket_keywords !== undefined) {
+          const kwArr = String(body.channels.ticket_keywords || '')
+            .split(',')
+            .map((k) => k.trim().toLowerCase())
+            .filter(Boolean)
+            .slice(0, 15);
+          const nextKw = { ...runtime.ticketKeywordsByGuild };
+          if (kwArr.length === 0) delete nextKw[guildId];
+          else nextKw[guildId] = kwArr;
+          dbSetJsonConfig('ticket_keywords', nextKw);
+          changes.push(`ticket_kw=[${kwArr.join(',')}]`);
+        }
+        if (Array.isArray(body.channels.chat_monitor_channels)) {
+          const validIds = [...new Set(body.channels.chat_monitor_channels.map((x) => String(x || '').trim()).filter((x) => /^\d{15,22}$/.test(x)))];
+          const nextMon = { ...runtime.chatMonitorChannelsByGuild };
+          if (validIds.length === 0) delete nextMon[guildId];
+          else nextMon[guildId] = validIds;
+          dbSetJsonConfig('chat_monitor_channels', nextMon);
+          changes.push(`chat_monitor=${validIds.length || 'all'}`);
+        }
+        if (Array.isArray(body.channels.excluded_channels)) {
+          const validExcl = [...new Set(body.channels.excluded_channels.map((x) => String(x || '').trim()).filter((x) => /^\d{15,22}$/.test(x)))];
+          dbSetJsonConfig('excluded_forums', validExcl);
+          changes.push(`excluded=${validExcl.length}`);
+        }
       }
 
       if (changes.length > 0) {
         reloadRuntimeConfig();
+        const guildObj = client.guilds.cache.get(guildId);
+        if (guildObj) {
+          purgeExcludedForumThreads(guildObj);
+          if (runtime.ticketBugEnabled) {
+            for (const ch of guildObj.channels.cache.values()) {
+              if (isTicketBugChannel(ch)) indexTicketBugChannel(ch, false).catch(() => {});
+            }
+          }
+        }
         addAuditLog(guildId, 'config', actor, 'dashboard settings', '', truncate(changes.join(', '), 280), 'Updated via Web Dashboard');
       }
       return sendDashboardJson(res, 200, { ok: true, changes });
@@ -13467,7 +13913,7 @@ const commandData = [
     .addBooleanOption((opt) =>
       opt
         .setName('include_salt')
-        .setDescription('Also attach .bot-secret.salt in your private reply (default: True)')
+        .setDescription('Also attach .bot-secret.salt in your private reply (default: False — opt-in only)')
         .setRequired(false)
     )
     .addBooleanOption((opt) =>
@@ -14522,6 +14968,32 @@ const commandData = [
             .setDescription('Auto-close/reopen linked GitHub issues when Discord thread tags change (default: False)')
             .setRequired(false)
         )
+        .addBooleanOption((o) =>
+          o
+            .setName('general_ai_prefilter')
+            .setDescription('Zero-AI pre-filter before calling AI in chat channels (default: True)')
+            .setRequired(false)
+        )
+        .addBooleanOption((o) =>
+          o
+            .setName('ai_custom_quickfix')
+            .setDescription('Allow AI-invented custom Quick Fixes to auto-pin without staff approval (default: False)')
+            .setRequired(false)
+        )
+        .addBooleanOption((o) =>
+          o
+            .setName('ticket_bug_tracking')
+            .setDescription('Track bug-report ticket channels under configured category/keywords (default: False)')
+            .setRequired(false)
+        )
+        .addIntegerOption((o) =>
+          o
+            .setName('db_retention_days')
+            .setDescription('Days to keep audit logs, team activity & vision cache (0 = forever, default: 60)')
+            .setMinValue(0)
+            .setMaxValue(365)
+            .setRequired(false)
+        )
     )
     .addSubcommand((sub) =>
       sub
@@ -14949,11 +15421,21 @@ client.once(Events.ClientReady, async (c) => {
   );
 
   for (const guild of c.guilds.cache.values()) {
+    if (ALLOWED_GUILD_IDS.length > 0 && !ALLOWED_GUILD_IDS.includes(guild.id)) {
+      log(`[SECURITY] Leaving unauthorized guild "${guild.name}" (${guild.id}) — not in ALLOWED_GUILD_IDS`);
+      await guild.leave().catch(() => {});
+      continue;
+    }
     seedDefaultFaqsForGuild(guild.id, true);
     seedDefaultQuickFixesForGuild(guild.id, true);
     await registerCommandsForGuild(guild);
-    // Startup catch-up: index all active & archived forum posts (marking pre-existing ones legacy/protected)
+    // Startup catch-up: index all active & archived forum posts + tracked bug ticket channels
     syncGuildForumsToDb(guild).catch((e) => recordError(`startup forum sync (${guild.name})`, e));
+    if (runtime.ticketBugEnabled) {
+      for (const ch of guild.channels.cache.values()) {
+        if (isTicketBugChannel(ch)) indexTicketBugChannel(ch, false).catch(() => {});
+      }
+    }
   }
 
   // Initial seeds (commits, releases, CI runs — never triggers false alerts on historical data!)
@@ -14964,11 +15446,36 @@ client.once(Events.ClientReady, async (c) => {
 });
 
 client.on(Events.GuildCreate, async (guild) => {
+  if (ALLOWED_GUILD_IDS.length > 0 && !ALLOWED_GUILD_IDS.includes(guild.id)) {
+    log(`[SECURITY] Auto-leaving unauthorized server "${guild.name}" (${guild.id}) — not in ALLOWED_GUILD_IDS`);
+    await guild.leave().catch(() => {});
+    return;
+  }
   log(`Joined / loaded server "${guild.name}" (${guild.id})`);
   seedDefaultFaqsForGuild(guild.id, true);
   seedDefaultQuickFixesForGuild(guild.id, true);
   await registerCommandsForGuild(guild);
   syncGuildForumsToDb(guild).catch((e) => recordError(`guild join forum sync (${guild.name})`, e));
+});
+
+client.on(Events.ChannelCreate, async (channel) => {
+  try {
+    if (!channel || !channel.guild || !isTicketBugChannel(channel)) return;
+    setTimeout(() => {
+      indexTicketBugChannel(channel, true).catch(() => {});
+    }, 6000).unref();
+    log(`[NEW BUG TICKET] #${channel.name} (${channel.id}) detected under ticket tracking`);
+  } catch (e) {
+    recordError('ChannelCreate ticket handler', e);
+  }
+});
+
+client.on(Events.ChannelDelete, (channel) => {
+  try {
+    if (channel && channel.id && dbGetThread(channel.id)) {
+      dbDeleteThread(channel.id);
+    }
+  } catch (_) {}
 });
 
 client.on(Events.ThreadCreate, async (thread, newlyCreated) => {
@@ -15191,6 +15698,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await handleDupAppealStaffButton(interaction);
         } else if (cid.startsWith('qf_worked:') || cid.startsWith('qf_failed:') || cid.startsWith('qf_remove:') || cid.startsWith('qf_save:')) {
           await handleQuickFixButton(interaction);
+        } else if (cid.startsWith('qf_ai_approve:') || cid.startsWith('qf_ai_reject:')) {
+          await handleAiQuickFixApprovalButton(interaction);
         } else if (cid.startsWith('cfix_yes:') || cid.startsWith('cfix_no:') || cid.startsWith('cfix_dismiss:') || cid.startsWith('cfix_lib_skip:')) {
           await handleCommunityFixButton(interaction);
         } else if (cid.startsWith('nl_act:')) {
@@ -15563,13 +16072,15 @@ client.on(Events.MessageCreate, async (message) => {
           }
         }
       }
+    } else if (isTicketBugChannel(message.channel)) {
+      indexTicketBugChannel(message.channel, false).catch(() => {});
     } else {
       const mentionsBotHere = Boolean(
         new RegExp(`<@!?${client.user.id}>`).test(message.content || '') ||
         message.mentions?.repliedUser?.id === client.user.id
       );
       if (!mentionsBotHere) {
-        // Unified Fast-AI Semantic Auto-FAQ & 1-Tap Chat Bug Report Offer (with anti-flood cooldowns)
+        // Unified Fast-AI Semantic Auto-FAQ & 1-Tap Chat Bug Report Offer (with pre-filter & channel selection)
         evaluateGeneralChatMessageWithAi(message).catch((e) =>
           console.warn(new Date().toISOString(), `[GENERAL CHAT AI WARN] ${e.message}`)
         );
@@ -15607,6 +16118,41 @@ function isAdminMember(perms) {
 // ---------------------------------------------------------------------------
 // Interactive /help Command Guide (Overview, Category Dropdown & Per-Command Details)
 // ---------------------------------------------------------------------------
+async function handleAiQuickFixApprovalButton(interaction) {
+  if (!isStaffMember(interaction.memberPermissions)) {
+    return interaction.reply({ content: '🔒 Staff only.', flags: MessageFlags.Ephemeral });
+  }
+  const [prefix, approvalId] = String(interaction.customId || '').split(':');
+  const entry = approvalId ? pendingAiQuickFixes.get(approvalId) : null;
+  if (!entry) {
+    return interaction.reply({ content: '⏳ That Quick-Fix approval prompt expired.', flags: MessageFlags.Ephemeral });
+  }
+  pendingAiQuickFixes.delete(approvalId);
+
+  if (prefix === 'qf_ai_reject') {
+    const emb = EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder())
+      .setColor(0x95a5a6)
+      .setFooter({ text: `Ignored by ${interaction.user.tag}` });
+    return interaction.update({ embeds: [emb], components: [] });
+  }
+
+  await interaction.deferUpdate();
+  const thread = await client.channels.fetch(entry.threadId).catch(() => null);
+  if (!thread || !thread.isThread()) {
+    return interaction.followUp({ content: '⚠️ Could not find that thread anymore.', flags: MessageFlags.Ephemeral }).catch(() => {});
+  }
+  const sent = await postAndPinQuickFixCard(thread, {
+    id: 'ai',
+    title: entry.title,
+    steps: entry.steps,
+    sourceLabel: `Staff-Approved Quick Fix (${interaction.user.tag})`,
+  }).catch(() => null);
+  const doneEmb = EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder())
+    .setColor(sent ? 0x2ecc71 : 0xe74c3c)
+    .setFooter({ text: sent ? `✅ Approved & pinned by ${interaction.user.tag}` : '❌ Could not post Quick Fix card' });
+  await interaction.editReply({ embeds: [doneEmb], components: [] }).catch(() => {});
+}
+
 async function handleDashboardCommand(interaction) {
   if (!isStaffMember(interaction.memberPermissions)) {
     return interaction.reply({
@@ -16474,6 +17020,9 @@ function buildStatusEmbed(guild, tab = 'all') {
     ['DeepWiki MCP Semantic Search', runtime.deepwikiEnabled],
     ['Weekly Auto-Backup', runtime.autoBackupEnabled],
     ['Weekly Staff Digest', runtime.autoDigestEnabled],
+    ['Chat AI Pre-Filter (Zero-AI Gate)', runtime.generalAiPrefilterEnabled],
+    ['AI Custom Quick-Fix Auto-Pin', runtime.aiCustomQuickfixEnabled],
+    ['Bug Ticket Channel Tracking', runtime.ticketBugEnabled],
   ];
   const onCount = featureMatrix.filter(([, v]) => v).length;
 
@@ -16901,7 +17450,7 @@ function isBotOwnerForSelfEdit(interaction) {
 
 function canConfigureSelfEdit(interaction) {
   if (!isAdminMember(interaction.memberPermissions)) return false;
-  if (runtime.botOwnerIds.length === 0) return true; // first-time claim by Admin when BOT_OWNER_ID not yet set
+  if (!runtime.botOwnerFromEnv || runtime.botOwnerIds.length === 0) return false; // strict .env BOT_OWNER_ID required
   return runtime.botOwnerIds.includes(String(interaction.user.id));
 }
 
@@ -17773,10 +18322,10 @@ async function handleSelfEditCommand(interaction) {
 
   if (sub === 'setup') {
     if (!canConfigureSelfEdit(interaction)) {
-      return interaction.reply({
-        content: '🔒 `/selfedit setup` is locked to the configured Bot Owner only.',
-        flags: MessageFlags.Ephemeral,
-      });
+      const msg = !runtime.botOwnerFromEnv
+        ? '🔒 `/selfedit setup` is disabled until `BOT_OWNER_ID=<your Discord User ID>` is set in your host `.env` file (prevents ownership takeover).'
+        : '🔒 `/selfedit setup` is locked to the configured `BOT_OWNER_ID` only.';
+      return interaction.reply({ content: msg, flags: MessageFlags.Ephemeral });
     }
     const modal = new ModalBuilder()
       .setCustomId('selfedit_modal:setup')
@@ -18066,9 +18615,7 @@ async function handleSelfEditModalSubmit(interaction) {
     if (token) {
       dbSetSecret('bot_github', token, interaction.user.tag);
     }
-    if (!runtime.botOwnerFromEnv && runtime.botOwnerIds.length === 0) {
-      dbSetConfig('bot_owner_id', String(interaction.user.id));
-    }
+    // Owner lock is strictly controlled by BOT_OWNER_ID in host .env (never claimed via Discord)
     reloadRuntimeConfig();
 
     let verifyMsg = '';
@@ -20838,16 +21385,34 @@ async function handleConfigCommand(interaction) {
     const autoDraftOpt = interaction.options.getBoolean('auto_draft_github_issue');
     const d2gCommentsOpt = interaction.options.getBoolean('discord_to_github_comments');
     const d2gStatusOpt = interaction.options.getBoolean('discord_to_github_status');
-    if (scannerOpt === null && previewOpt === null && autoDraftOpt === null && d2gCommentsOpt === null && d2gStatusOpt === null) {
+    const prefilterOpt = interaction.options.getBoolean('general_ai_prefilter');
+    const aiQfOpt = interaction.options.getBoolean('ai_custom_quickfix');
+    const ticketTrackOpt = interaction.options.getBoolean('ticket_bug_tracking');
+    const retDaysOpt = interaction.options.getInteger('db_retention_days');
+    if (
+      scannerOpt === null &&
+      previewOpt === null &&
+      autoDraftOpt === null &&
+      d2gCommentsOpt === null &&
+      d2gStatusOpt === null &&
+      prefilterOpt === null &&
+      aiQfOpt === null &&
+      ticketTrackOpt === null &&
+      retDaysOpt === null
+    ) {
       return interaction.reply({
         content:
-          `🛡️ **Developer Security & GitHub Sync Toggles**\n` +
+          `🛡️ **Developer Security, Scale & GitHub Sync Toggles**\n` +
           `• **Secret & Token Leak Auto-Scanner:** **${runtime.secretScannerEnabled ? 'ON' : 'OFF'}**\n` +
           `• **GitHub Permalink Code Previews (\`#L14-L32\`):** **${runtime.permalinkPreviewEnabled ? 'ON' : 'OFF'}**\n` +
           `• **Auto-Draft GitHub Issue (3+ votes / 2+ dupes):** **${runtime.autoDraftGithubIssueEnabled ? 'ON' : 'OFF'}**\n` +
-          `• **Discord → GitHub Comment Auto-Sync (Staff/OP):** **${runtime.discordToGithubCommentsEnabled ? 'ON' : 'OFF'}** *(manual right-click \`Push to GitHub Issue\` always available)*\n` +
-          `• **Discord → GitHub Close/Reopen Auto-Sync:** **${runtime.discordToGithubStatusEnabled ? 'ON' : 'OFF'}** *(when OFF, prompts staff with 1-tap button)*\n` +
-          `-# Toggle anytime with \`/config dev-tools\`.`,
+          `• **Discord → GitHub Comment Auto-Sync (Staff/OP):** **${runtime.discordToGithubCommentsEnabled ? 'ON' : 'OFF'}**\n` +
+          `• **Discord → GitHub Close/Reopen Auto-Sync:** **${runtime.discordToGithubStatusEnabled ? 'ON' : 'OFF'}**\n` +
+          `• **Chat AI Pre-Filter (Zero-AI Gate):** **${runtime.generalAiPrefilterEnabled ? 'ON' : 'OFF'}**\n` +
+          `• **Auto-Pin AI-Invented Quick Fixes:** **${runtime.aiCustomQuickfixEnabled ? 'ON' : 'OFF'}** *(OFF = requires staff 1-tap approval)*\n` +
+          `• **Track Bug-Report Ticket Channels:** **${runtime.ticketBugEnabled ? 'ON' : 'OFF'}**\n` +
+          `• **Log / Cache Retention:** **${runtime.dbRetentionDays === 0 ? 'Forever (0)' : `${runtime.dbRetentionDays} days`}**\n` +
+          `-# Toggle anytime with \`/config dev-tools\` or in \`/dashboard open\`.`,
         flags: MessageFlags.Ephemeral,
       });
     }
@@ -20877,6 +21442,22 @@ async function handleConfigCommand(interaction) {
     if (d2gStatusOpt !== null) {
       dbSetConfig('discord_to_github_status_enabled', String(d2gStatusOpt));
       changes.push(`Discord → GitHub Close/Reopen Auto-Sync → **${d2gStatusOpt ? 'ON' : 'OFF'}**`);
+    }
+    if (prefilterOpt !== null) {
+      dbSetConfig('general_ai_prefilter_enabled', String(prefilterOpt));
+      changes.push(`Chat AI Pre-Filter → **${prefilterOpt ? 'ON' : 'OFF'}**`);
+    }
+    if (aiQfOpt !== null) {
+      dbSetConfig('ai_custom_quickfix_enabled', String(aiQfOpt));
+      changes.push(`AI Custom Quick-Fix Auto-Pin → **${aiQfOpt ? 'ON' : 'OFF'}**`);
+    }
+    if (ticketTrackOpt !== null) {
+      dbSetConfig('ticket_bug_enabled', String(ticketTrackOpt));
+      changes.push(`Ticket Bug Tracking → **${ticketTrackOpt ? 'ON' : 'OFF'}**`);
+    }
+    if (retDaysOpt !== null) {
+      dbSetConfig('db_retention_days', String(retDaysOpt));
+      changes.push(`DB Log Retention → **${retDaysOpt === 0 ? 'Forever' : `${retDaysOpt} days`}**`);
     }
     reloadRuntimeConfig();
     addAuditLog(interaction.guildId, 'config', interaction.user.tag, 'dev-tools', '', changes.join(' | '), 'Updated dev-tools toggles');
@@ -21197,8 +21778,8 @@ async function handleVerifyBugCommand(interaction) {
     return interaction.reply({ content: '🔒 `/verifybug` is for staff only (requires Manage Messages).', flags: MessageFlags.Ephemeral });
   }
   const channel = interaction.channel || (await client.channels.fetch(interaction.channelId).catch(() => null));
-  if (!channel || !channel.isThread()) {
-    return interaction.reply({ content: '⚠️ Run `/verifybug` inside a bug or suggestion thread.', flags: MessageFlags.Ephemeral });
+  if (!channel || !isTrackableBugContainer(channel)) {
+    return interaction.reply({ content: '⚠️ Run `/verifybug` inside a bug/suggestion thread or tracked bug ticket channel.', flags: MessageFlags.Ephemeral });
   }
   if (isChannelInExcludedForum(channel)) {
     return interaction.reply({
@@ -21536,9 +22117,9 @@ async function handleAssistCommand(interaction) {
     });
   }
 
-  if (!channel || !channel.isThread()) {
+  if (!channel || !isTrackableBugContainer(channel)) {
     return interaction.reply({
-      content: '⚠️ Run `/assist start` or `/assist stop` inside a forum thread.',
+      content: '⚠️ Run `/assist start` or `/assist stop` inside a forum thread or tracked bug ticket channel.',
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -24011,8 +24592,8 @@ async function handleCreateIssueCommand(interaction) {
     return interaction.reply({ content: '⚠️ SQLite database is unavailable.', flags: MessageFlags.Ephemeral });
   }
   const channel = interaction.channel || (await client.channels.fetch(interaction.channelId).catch(() => null));
-  if (!channel || !channel.isThread()) {
-    return interaction.reply({ content: '⚠️ Run `/createissue` inside a bug or suggestion forum thread.', flags: MessageFlags.Ephemeral });
+  if (!channel || !isTrackableBugContainer(channel)) {
+    return interaction.reply({ content: '⚠️ Run `/createissue` inside a bug/suggestion forum thread or tracked bug ticket channel.', flags: MessageFlags.Ephemeral });
   }
   if (isChannelInExcludedForum(channel)) {
     return interaction.reply({
@@ -24269,10 +24850,15 @@ async function handleBackupCommand(interaction) {
       flags: MessageFlags.Ephemeral,
     });
   }
+  if (runtime.botOwnerIds.length > 0 && !runtime.botOwnerIds.includes(String(interaction.user.id))) {
+    return interaction.reply({
+      content: '🔒 `/backup` is locked to `BOT_OWNER_ID` because the SQLite database contains bot-wide data.',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  const includeSaltOpt = interaction.options.getBoolean('include_salt');
-  const includeSalt = includeSaltOpt !== false; // default true
+  const includeSalt = Boolean(interaction.options.getBoolean('include_salt')); // default false (opt-in only)
   const postToLog = Boolean(interaction.options.getBoolean('post_to_log'));
 
   try {
@@ -24617,6 +25203,25 @@ async function runWeeklyMaintenanceTick() {
       if (postedAny) {
         dbSetConfig('last_weekly_digest_ms', String(now));
         log('[WEEKLY DIGEST OK] Posted 7-day staff digest');
+      }
+    }
+  }
+
+  if (runtime.dbRetentionDays > 0) {
+    const lastPrune = Number(dbGetConfig('last_db_retention_prune_ms', '0')) || 0;
+    if (now - lastPrune >= SEVEN_DAYS_MS) {
+      try {
+        const cutoffMs = now - runtime.dbRetentionDays * 24 * 60 * 60 * 1000;
+        const r1 = db.prepare('DELETE FROM audit_logs WHERE at_ms < ?').run(cutoffMs);
+        const r2 = db.prepare('DELETE FROM team_activity WHERE at_ms < ?').run(cutoffMs);
+        const r3 = db.prepare('DELETE FROM attachment_cache WHERE created_at_ms < ?').run(cutoffMs);
+        dbSetConfig('last_db_retention_prune_ms', String(now));
+        const prunedTotal = (r1?.changes || 0) + (r2?.changes || 0) + (r3?.changes || 0);
+        if (prunedTotal > 0) {
+          log(`[DB RETENTION] Pruned ${prunedTotal} old row(s) older than ${runtime.dbRetentionDays}d (audit=${r1?.changes || 0}, team=${r2?.changes || 0}, vision=${r3?.changes || 0})`);
+        }
+      } catch (e) {
+        recordError('weekly db retention prune', e);
       }
     }
   }
@@ -25261,6 +25866,9 @@ const SAFE_NL_SETTINGS = {
   auto_draft_github_issue: { dbKey: 'auto_draft_github_issue_enabled', label: 'Auto-Draft GitHub Issue (3+ votes / 2+ dupes)', type: 'bool', getCur: () => runtime.autoDraftGithubIssueEnabled, cmdArg: 'auto_draft_github_issue', slashBase: '/config dev-tools' },
   discord_to_github_comments: { dbKey: 'discord_to_github_comments_enabled', label: 'Discord -> GitHub Comment Auto-Sync', type: 'bool', getCur: () => runtime.discordToGithubCommentsEnabled, cmdArg: 'discord_to_github_comments', slashBase: '/config dev-tools' },
   discord_to_github_status: { dbKey: 'discord_to_github_status_enabled', label: 'Discord -> GitHub Close/Reopen Auto-Sync', type: 'bool', getCur: () => runtime.discordToGithubStatusEnabled, cmdArg: 'discord_to_github_status', slashBase: '/config dev-tools' },
+  general_ai_prefilter: { dbKey: 'general_ai_prefilter_enabled', label: 'Chat AI Pre-Filter (Zero-AI Gate)', type: 'bool', getCur: () => runtime.generalAiPrefilterEnabled, cmdArg: 'general_ai_prefilter', slashBase: '/config dev-tools' },
+  ai_custom_quickfix: { dbKey: 'ai_custom_quickfix_enabled', label: 'Auto-Pin AI-Invented Quick Fixes', type: 'bool', getCur: () => runtime.aiCustomQuickfixEnabled, cmdArg: 'ai_custom_quickfix', slashBase: '/config dev-tools' },
+  ticket_bug_tracking: { dbKey: 'ticket_bug_enabled', label: 'Track Bug-Report Ticket Channels', type: 'bool', getCur: () => runtime.ticketBugEnabled, cmdArg: 'ticket_bug_tracking', slashBase: '/config dev-tools' },
 };
 
 function pruneExpiredNlActions() {
@@ -26887,7 +27495,7 @@ async function runAutoSummaryForThread(thread, actorLabel = 'bot (auto-summary)'
 
   const row = dbGetThread(thread.id);
   if (row && (row.auto_summary_posted || row.is_excluded)) return false;
-  if (activeJobs.has(thread.id) || activeJobs.size >= MAX_CONCURRENT_JOBS) return false;
+  if (activeJobs.has(thread.id) || activeJobs.size >= Math.max(1, MAX_CONCURRENT_JOBS - 1)) return false;
 
   // Smart Auto-Summary Gate: don't clutter short, clear 1–2 message posts with a redundant summary!
   // Auto-summary only fires when: /assist gathered answers, OR thread has 3+ human messages, OR linked/merged threads exist, OR a crash log/text file is attached, OR starter post is very long (>1100 chars).
@@ -27028,9 +27636,9 @@ async function handleThreadAnalysis(interaction, mode) {
   if (!channel && interaction.channelId) {
     channel = await client.channels.fetch(interaction.channelId).catch(() => null);
   }
-  if (!channel || !channel.isThread()) {
+  if (!channel || !isTrackableBugContainer(channel)) {
     return interaction.reply({
-      content: `⚠️ Please run \`${cmdLabel}\` inside a forum post (thread), not in a normal channel.`,
+      content: `⚠️ Please run \`${cmdLabel}\` inside a forum post (thread) or a tracked bug ticket channel.`,
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -27883,6 +28491,16 @@ if (!DISCORD_TOKEN) {
       }
       for (const [k, v] of pendingChatReportModals.entries()) {
         if (now > (v?.expiresAtMs || 0)) pendingChatReportModals.delete(k);
+      }
+      for (const [k, v] of pendingSkillEdits.entries()) {
+        if (now > (v?.expiresAtMs || 0)) pendingSkillEdits.delete(k);
+      }
+      for (const [k, v] of pendingAiQuickFixes.entries()) {
+        if (now - (v?.createdAtMs || 0) > 24 * 60 * 60 * 1000) pendingAiQuickFixes.delete(k);
+      }
+      for (const [k, v] of stickyActivityState.entries()) {
+        const last = Math.max(v?.lastPostedAtMs || 0, v?.lastChatMsgAtMs || 0);
+        if (!last || now - last > 7 * 24 * 60 * 60 * 1000) stickyActivityState.delete(k);
       }
       for (const [k, v] of recentBotTagEdits.entries()) {
         if (now > v) recentBotTagEdits.delete(k);

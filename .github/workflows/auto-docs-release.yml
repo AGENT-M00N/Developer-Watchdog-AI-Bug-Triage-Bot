@@ -1,0 +1,58 @@
+name: Auto-Sync README & Release Notes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.js'
+
+permissions:
+  contents: write
+
+jobs:
+  sync-docs:
+    if: github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[skip ci]')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Sync README & CHANGELOG from index.js
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: node scripts/sync-readme.mjs
+
+      - name: Commit updated docs to main
+        id: commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet README.md CHANGELOG.md; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            VER=$(node -e "const s=require('fs').readFileSync('index.js','utf8');console.log((s.match(/const BOT_VERSION = '([^']+)'/)||[])[1]||'latest')")
+            git add README.md CHANGELOG.md
+            git commit -m "chore(docs): auto-sync README for v${VER} [skip ci]"
+            git push origin main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release on version bump
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${{ steps.commit.outputs.version }}"
+          TAG="v${VER}"
+          if ! git rev-parse "$TAG" >/dev/null 2>&1 && [ -f .release-notes.tmp.md ]; then
+            gh release create "$TAG" --title "DevHelper ${TAG}" --notes-file .release-notes.tmp.md
+          fi

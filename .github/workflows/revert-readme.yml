@@ -1,0 +1,43 @@
+name: Revert Last Auto-README Update
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: 'Optional: specific commit SHA to restore README.md from (leave blank for previous version)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  revert-readme:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+
+      - name: Restore README.md and CHANGELOG.md
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TARGET="${{ github.event.inputs.target_sha }}"
+          if [ -z "$TARGET" ]; then
+            AUTO_SHA=$(git log --grep="chore(docs): auto-sync README" -n 1 --format="%H")
+            if [ -n "$AUTO_SHA" ]; then
+              TARGET="${AUTO_SHA}^"
+            else
+              TARGET="HEAD~1"
+            fi
+          fi
+          git checkout "$TARGET" -- README.md
+          git checkout "$TARGET" -- CHANGELOG.md 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "No changes to revert."
+            exit 0
+          fi
+          git commit -m "revert(docs): restore README.md from ${TARGET} [skip ci]"
+          git push origin main
