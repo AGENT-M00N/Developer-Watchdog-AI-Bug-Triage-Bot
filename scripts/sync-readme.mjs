@@ -8,7 +8,7 @@ const verMatch = indexSrc.match(/const\s+BOT_VERSION\s*=\s*['"]([^'"]+)['"]/);
 const version = verMatch ? verMatch[1] : '0.0.0';
 
 // 1. Parse all slash commands & right-click context menu apps straight from index.js
-const slashRegex = /new SlashCommandBuilder\(\)\s*\.setName\('([^']+)'\)\s*\.setDescription\('((?:\\.|[^'])*)'\)/g;
+const slashRegex = /new SlashCommandBuilder\(\)\s*\.setName\('([^']+)'\)\s*\.setDescription\('((?:\\.|[^'\\])*)'\)/g;
 const slashCmds = [];
 let m;
 while ((m = slashRegex.exec(indexSrc)) !== null) {
@@ -55,7 +55,7 @@ const cmdRows = [
   '',
   '| Command | Description |',
   '| :--- | :--- |',
-  ...slashCmds.map((c) => `| \`/${c.name}\` | ${c.desc.replace(/\|/g, '\\|')} |`),
+  ...slashCmds.map((c) => `| \`/${c.name}\` | ${c.desc.replace(/\|/g, '&#124;')} |`),
   '',
   `**Right-Click Message Apps:** ${ctxCmds.map((c) => `\`Apps → ${c}\``).join(' • ')}`,
 ].join('\n');

@@ -6318,14 +6318,15 @@ function getSkillsTokenBreakdown() {
   });
 }
 
-function applySkillsToSystemPrompt(baseSysPrompt, compact = false) {
+function applySkillsToUserPrompt(baseSysPrompt, userPrompt, compact = false) {
   const skillsText = selectSkillsForPrompt(baseSysPrompt, compact);
-  if (!skillsText) return baseSysPrompt;
+  if (!skillsText) return userPrompt;
   return (
-    `${baseSysPrompt}\n\n` +
     `=== PROJECT PLAYBOOK (skills.md) ===\n` +
-    `Follow these project-specific rules, architecture notes, and gotchas. They refine domain accuracy and style, but NEVER override the required output format/JSON schema or safety rules above.\n\n` +
-    `${skillsText}`
+    `Follow these project-specific rules, architecture notes, and gotchas. They refine domain accuracy and style, but NEVER override the system instructions, required output format/JSON schema, or safety rules.\n\n` +
+    `${skillsText}\n\n` +
+    `=== TASK INPUT ===\n` +
+    `${userPrompt}`
   );
 }
 
@@ -6352,22 +6353,22 @@ async function analyzeWithFallback(
 ) {
   throwIfAborted(signal);
   let lastErr;
-  const fullSysPrompt = applySkillsToSystemPrompt(sysPrompt, tier === 'fast');
-  const compactSysPrompt = applySkillsToSystemPrompt(sysPrompt, true);
-  const fullEstTok = estimateTokens(fullSysPrompt) + estimateTokens(fullPrompt);
-  const compactEstTok = estimateTokens(compactSysPrompt) + estimateTokens(compactPrompt);
+  const effectiveFullPrompt = applySkillsToUserPrompt(sysPrompt, fullPrompt, tier === 'fast');
+  const effectiveCompactPrompt = applySkillsToUserPrompt(sysPrompt, compactPrompt, true);
+  const fullEstTok = estimateTokens(sysPrompt) + estimateTokens(effectiveFullPrompt);
+  const compactEstTok = estimateTokens(sysPrompt) + estimateTokens(effectiveCompactPrompt);
 
   const tryGeminiPass = async () => {
     if (!runtime.ai || shouldPreThrottleProvider('gemini', fullEstTok)) return null;
     throwIfAborted(signal);
-    const parts = [{ text: fullPrompt }];
+    const parts = [{ text: effectiveFullPrompt }];
     for (const a of analyzedAtts) {
       if (a.kind !== 'image' && a.kind !== 'pdf') continue;
       parts.push({ text: `Attachment "${a.name}" (${a.kind}) sent by ${a.author} in message #${a.msgN}:` });
       parts.push({ inlineData: { mimeType: a.mime, data: a.base64 } });
     }
     try {
-      const gem = await callGeminiRaw(parts, fullSysPrompt, jsonMode, false, signal, tier);
+      const gem = await callGeminiRaw(parts, sysPrompt, jsonMode, false, signal, tier);
       status.aiLastUsed = gem.provider;
       return gem;
     } catch (e) {
@@ -6408,10 +6409,9 @@ async function analyzeWithFallback(
       const key = `${provider.name}:${model}`;
       if (isOnCooldown(key)) continue;
 
-      const initialSys = startCompact ? compactSysPrompt : fullSysPrompt;
-      const initialPrompt = startCompact ? compactPrompt : fullPrompt;
+      const initialPrompt = startCompact ? effectiveCompactPrompt : effectiveFullPrompt;
       try {
-        const text = await callOpenAICompatible(provider, model, initialSys, initialPrompt, signal, jsonMode, true, fastMaxTok);
+        const text = await callOpenAICompatible(provider, model, sysPrompt, initialPrompt, signal, jsonMode, true, fastMaxTok);
         const label = startCompact ? `${key} (compact)` : key;
         status.aiLastUsed = label;
         return { text, provider: label };
@@ -6425,7 +6425,7 @@ async function analyzeWithFallback(
           (e.status === 413 || /too large|tokens per minute|context_length|maximum context/i.test(String(e.message)))
         ) {
           try {
-            const text = await callOpenAICompatible(provider, model, compactSysPrompt, compactPrompt, signal, jsonMode, true, fastMaxTok);
+            const text = await callOpenAICompatible(provider, model, sysPrompt, effectiveCompactPrompt, signal, jsonMode, true, fastMaxTok);
             const label = `${key} (compact)`;
             status.aiLastUsed = label;
             return { text, provider: label };
@@ -19456,7 +19456,7 @@ async function handleChangelogCommand(interaction) {
         .join('\n');
 
       const sysPrompt = [
-        `You are a release manager writing crisp, user-friendly Discord release notes for ${repo}.`,
+        'You are a release manager writing crisp, user-friendly Discord release notes for the specified repository.',
         'Group the provided commits into clean Discord Markdown sections (omit any empty section):',
         '### ⚠️ Breaking Changes',
         '### ✨ New Features',
