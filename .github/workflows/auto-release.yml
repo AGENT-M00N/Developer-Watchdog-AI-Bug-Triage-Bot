@@ -1,0 +1,82 @@
+name: Auto Sync Docs & Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.js'
+      - 'scripts/sync-readme.mjs'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-sync-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-and-release:
+    # Never loop on commits created by this workflow itself
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout full history & tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Extract BOT_VERSION from index.js
+        id: ver
+        run: |
+          VER=$(node -e "const s=require('fs').readFileSync('index.js','utf8'); const m=s.match(/const\s+BOT_VERSION\s*=\s*['\"]([^'\"]+)['\"]/); console.log(m?m[1]:'');")
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "Detected BOT_VERSION: $VER"
+
+      - name: Sync README.md, CHANGELOG.md & generate release notes
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: node scripts/sync-readme.mjs
+
+      - name: Commit updated README.md & CHANGELOG.md
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md CHANGELOG.md
+          if ! git diff --cached --quiet; then
+            git commit -m "docs: auto-sync README & CHANGELOG for ${{ steps.ver.outputs.tag }} [skip deploy]"
+            git push
+          else
+            echo "No README.md or CHANGELOG.md changes to commit."
+          fi
+
+      - name: Create or update GitHub Release with changelog notes
+        if: steps.ver.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          TITLE="DevHelper ${TAG}"
+          if [ -f .release-notes.tmp.md ]; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Release $TAG already exists — updating release notes body..."
+              gh release edit "$TAG" --title "$TITLE" --notes-file .release-notes.tmp.md
+            else
+              echo "Creating new release $TAG with generated notes..."
+              gh release create "$TAG" --title "$TITLE" --notes-file .release-notes.tmp.md
+            fi
+          else
+            if ! gh release view "$TAG" >/dev/null 2>&1; then
+              gh release create "$TAG" --title "$TITLE" --generate-notes
+            else
+              echo "Release $TAG already exists and no new notes file generated."
+            fi
+          fi
