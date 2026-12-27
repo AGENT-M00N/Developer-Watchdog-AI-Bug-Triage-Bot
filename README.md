@@ -8,7 +8,7 @@
 
 ![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
 ![Discord.js v14](https://img.shields.io/badge/Discord.js-v14-5865F2?logo=discord&logoColor=white)
-![SQLite WAL + FTS5](https://img.shields.io/badge/SQLite-node%3Asqlite%20(WAL%20%2B%20FTS5)-003B57?logo=sqlite&logoColor=white)
+![SQLite WAL + FTS5](https://img.shields.io/badge/SQLite-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white)-003B57?logo=sqlite&logoColor=white)
 ![License AGPLv3](https://img.shields.io/badge/License-AGPLv3-blue)
 
 An autonomous, self-hosted Discord developer watchdog, AI bug-triage assistant, **built-in Web Control Dashboard**, and **two-way GitHub-synced** support bot built on **Node.js v24+** and **Discord.js v14**.
@@ -22,13 +22,12 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 <!-- AUTO:LATEST_CHANGES:START -->
 ### What's New in `v12.28.0` (2026-12-27)
 
-- **Bug & Issue Similarity Search:** Added advanced database searching capabilities (`dbSearchClosedGithubIssues` and `findSimilarAndPastBugs`) to match current queries with past closed GitHub issues and similar open or resolved Discord threads.
-- **Improved Quota Dashboard Status:** Added an `🟠 Outage/Timeout` badge and specific filtering in quota tracking to prevent temporary network/timeout outages on a single congested provider from falsely depressing healthy background reserve metrics.
-- **Enhanced AI Context & Speaker Roles:** Updated AI prompts to include speaker role tags (`[OP]`, `[DEV]`, `[MOD/ADMIN]`, `[MEMBER]`) and reply links, along with strict chronological rules to prioritize latest thread clarifications.
-- **Stricter AI File Relevance & Multi-Issue Guidelines:** Added guidelines for AI analysis instructing it to cleanly separate multi-issue threads and strictly forbid citing unverified file paths or method names unless confirmed by local numbered code lines.
-- **Adjusted Failure Cooldown Timers:** Increased HTTP rate limit (HTTP 429) cooldowns from 90 seconds to 5 minutes, and general HTTP timeout/error cooldowns from 3 minutes to 10 minutes.
-- **Removed Deprecated Models:** Cleaned up default model lists by removing references to `openai/gpt-oss-20b` and `gpt-oss-20b`.
-- **Bot Version Bump:** Updated internal `BOT_VERSION` constant from `12.27.0` to `12.28.0`.
+- **Version Bump:** Updated the bot version constant from `v12.27.0` to `v12.28.0`.
+- **Enhanced Quota Dashboard & Outage Handling:** Added a distinct `🟠 Outage/Timeout` badge for temporary 5xx/timeout provider errors and updated quota calculations so congested providers do not drag down healthy ones.
+- **Improved Bug Similarity Search:** Added `dbSearchClosedGithubIssues` and `findSimilarAndPastBugs` helpers to surface similar open/past Discord threads and GitHub issues based on FTS5 matches and keyword overlap.
+- **Speaker-Aware AI Prompts:** Updated AI prompt rules to parse speaker roles (`[DEV]`, `[MOD/ADMIN]`, `[OP]`) and handle multi-issue threads and chronological corrections accurately.
+- **Stricter AI File Citation Rules:** Enforced zero unverified file/method leaks by requiring local source line verification before citing file paths or providing code fixes.
+- **Extended Failure Cooldowns:** Increased HTTP 429 rate limit cooldowns from 90 seconds to 5 minutes, and timeout/HTTP error cooldowns from 3 minutes to 10 minutes.
 <!-- AUTO:LATEST_CHANGES:END -->
 
 ---
