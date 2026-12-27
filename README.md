@@ -8,7 +8,7 @@
 
 ![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
 ![Discord.js v14](https://img.shields.io/badge/Discord.js-v14-5865F2?logo=discord&logoColor=white)
-![SQLite WAL + FTS5](https://img.shields.io/badge/SQLite-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white)-003B57?logo=sqlite&logoColor=white)
+![SQLite WAL + FTS5](https://img.shields.io/static/v1?label=SQLite&message=WAL%20%2B%20FTS5&color=003B57&logo=sqlite&logoColor=white)
 ![License AGPLv3](https://img.shields.io/badge/License-AGPLv3-blue)
 
 An autonomous, self-hosted Discord developer watchdog, AI bug-triage assistant, **built-in Web Control Dashboard**, and **two-way GitHub-synced** support bot built on **Node.js v24+** and **Discord.js v14**.
