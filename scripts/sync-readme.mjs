@@ -83,9 +83,13 @@ const toggleRows = [
   toggles.map((t) => `\`${t.key}\``).join(' • '),
 ].join('\n');
 
-// Auto-repair broken SQLite WAL + FTS5 Shields.io badge (unescaped '+' breaks img.shields.io)
-const fixedSqliteBadgeUrl = 'https://img.shields.io/badge/SQLite-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white';
-readme = readme.replace(/https:\/\/img\.shields\.io\/badge\/SQLite[^)"'\s]+/g, fixedSqliteBadgeUrl);
+// Auto-repair broken SQLite WAL + FTS5 badge using Shields.io static/v1 query params (immune to '+' / '()' path bugs)
+const fixedSqliteBadge =
+  '![SQLite WAL + FTS5](https://img.shields.io/static/v1?label=SQLite&message=WAL%20%2B%20FTS5&color=003B57&logo=sqlite&logoColor=white)';
+readme = readme.replace(
+  /!\[SQLite WAL \+ FTS5\]\([^)\n]+\)(?:-003B57\?logo=sqlite&logoColor=white\))?/g,
+  fixedSqliteBadge
+);
 
 readme = replaceBlock(readme, 'VERSION', `# DevHelper (\`v${version}\`)`);
 readme = replaceBlock(readme, 'COMMANDS', cmdRows);
@@ -123,7 +127,7 @@ const latestChangesBlock = getBlock(readme, 'LATEST_CHANGES');
 const changelogMissingVersion = !existingChangelog.includes(`## v${version} (`);
 const readmeMissingVersion = !latestChangesBlock.includes(`v${version}`);
 const versionBumped = Boolean(prevVersion && prevVersion !== version);
-const needsReleaseNotes = versionBumped || changelogMissingVersion || readmeMissingVersion;
+const needsReleaseNotes = changelogMissingVersion || readmeMissingVersion;
 
 console.log(
   `[SYNC] Current: v${version} | Prev ref: ${prevRef || '(none — check fetch-depth: 0)'} (v${prevVersion || '?'}) | ` +
