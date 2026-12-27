@@ -125,7 +125,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.27.0';
+const BOT_VERSION = '12.28.0';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -1765,12 +1765,28 @@ function computeQuotaDashboard() {
     const remPctDaily = Math.max(0, Math.min(100, Math.round((remReqDaily / Math.max(1, rpdCap)) * 100)));
     const remRpmPct = Math.max(0, Math.min(100, Math.round(((lim.rpm - min.reqs) / Math.max(1, lim.rpm)) * 100)));
 
+    const cooldownReasons = models
+      .map((m) => {
+        const e = modelCooldowns.get(`${name}:${m}`);
+        return e && e.untilMs > Date.now() ? String(e.reason || '') : '';
+      })
+      .filter(Boolean);
+    const isTempOutageOnly =
+      allCooled &&
+      remReqDaily > 0 &&
+      cooldownReasons.length > 0 &&
+      cooldownReasons.every((r) => /timeout|breaker|5\d\d|400 DEGRADED/i.test(r));
+
     let badge = '🟢 Healthy';
-    if (allCooled || remReqDaily <= 0) badge = `🔴 Cooldown${maxCooldownSec ? ` (${maxCooldownSec}s)` : ''}`;
+    if (isTempOutageOnly) badge = `🟠 Outage/Timeout${maxCooldownSec ? ` (${maxCooldownSec}s)` : ''}`;
+    else if (allCooled || remReqDaily <= 0) badge = `🔴 Cooldown${maxCooldownSec ? ` (${maxCooldownSec}s)` : ''}`;
     else if (remPctDaily < 20 || remRpmPct < 20) badge = '🟡 Low — slow down';
 
-    totalRpdCap += rpdCap;
-    totalRemWeighted += allCooled ? 0 : remReqDaily;
+    // Do not let temporary timeout/5xx outages on one congested provider drag healthy providers below the background reserve
+    if (!isTempOutageOnly) {
+      totalRpdCap += rpdCap;
+      totalRemWeighted += allCooled ? 0 : remReqDaily;
+    }
 
     providers.push({
       name,
@@ -4076,19 +4092,35 @@ function buildOpenCatalogForAi(guildId, excludeThreadId, detectedApp, allowedGhR
   };
 }
 
-function getRecentResolvedThreadsForAi(guildId, excludeThreadId, detectedApp, authorId = null, limit = 18) {
+function getRecentResolvedThreadsForAi(guildId, excludeThreadId, detectedApp, authorId = null, limit = 18, queryText = '') {
   if (!db || !guildId) return [];
-  const rows = db
+  const rowMap = new Map();
+
+  // 1. Pin relevant FTS5 matches from ALL past resolved threads first (so older FIXED bugs are never missed)
+  if (queryText && String(queryText).trim().length >= 8) {
+    const ftsHits = dbSearchResolvedThreads(guildId, queryText, excludeThreadId, 10);
+    for (const r of ftsHits) {
+      if (r && r.thread_id) rowMap.set(r.thread_id, { raw: r, ftsMatched: true });
+    }
+  }
+
+  // 2. Fill with most recently active resolved threads
+  const recentRows = db
     .prepare(
       `SELECT * FROM threads
        WHERE guild_id = ? AND is_excluded = 1 AND pinned = 0 AND thread_id <> ?
        ORDER BY last_activity_ms DESC LIMIT 60`
     )
     .all(String(guildId), String(excludeThreadId || ''));
+  for (const r of recentRows) {
+    if (r && r.thread_id && !rowMap.has(r.thread_id)) {
+      rowMap.set(r.thread_id, { raw: r, ftsMatched: false });
+    }
+  }
 
   const fixed = [];
-  for (const r of rows) {
-    const tags = safeJsonParse(r.applied_tags_json, []);
+  for (const { raw: r, ftsMatched } of rowMap.values()) {
+    const tags = Array.isArray(r.applied_tags) ? r.applied_tags : safeJsonParse(r.applied_tags_json, []);
     const wasFixed = tags.some((t) => /^(fixed|resolved|solved|implemented)$/i.test(String(t).trim()));
     if (!wasFixed) continue;
     const rApp = resolveAppForThread(r.forum_id, `${r.title} ${r.starter_text} ${r.summary_card}`);
@@ -4100,14 +4132,20 @@ function getRecentResolvedThreadsForAi(guildId, excludeThreadId, detectedApp, au
       thread: {
         ...r,
         applied_tags: tags,
-        suspected_files: safeJsonParse(r.suspected_files_json, []),
+        suspected_files: Array.isArray(r.suspected_files) ? r.suspected_files : safeJsonParse(r.suspected_files_json, []),
       },
       sameAuthor,
+      ftsMatched,
     });
   }
 
-  // Prioritize same-author resolved threads first, then most recently fixed
-  fixed.sort((a, b) => Number(b.sameAuthor) - Number(a.sameAuthor) || (b.thread.last_activity_ms || 0) - (a.thread.last_activity_ms || 0));
+  // Prioritize FTS5 semantic matches & same-author threads first, then most recently fixed
+  fixed.sort(
+    (a, b) =>
+      Number(b.ftsMatched) - Number(a.ftsMatched) ||
+      Number(b.sameAuthor) - Number(a.sameAuthor) ||
+      (b.thread.last_activity_ms || 0) - (a.thread.last_activity_ms || 0)
+  );
   return fixed.slice(0, limit);
 }
 
@@ -4224,6 +4262,184 @@ function dbSearchOpenGithubIssues(queryText, limit = 6, allowedRepos = null) {
   }
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, limit).map((x) => x.issue);
+}
+
+function dbSearchClosedGithubIssues(queryText, limit = 4, allowedRepos = null) {
+  if (!db) return [];
+  let allowedSet = null;
+  if (Array.isArray(allowedRepos)) {
+    if (allowedRepos.length === 0) return [];
+    allowedSet = new Set(allowedRepos.map((r) => String(r).toLowerCase()));
+  }
+
+  const ftsQuery = buildFtsQuery(queryText);
+  if (status.ftsEnabled && ftsQuery) {
+    try {
+      const fetchCap = allowedSet ? Math.max(limit * 5, 25) : limit;
+      const rows = db
+        .prepare(
+          `SELECT g.*, bm25(github_issues_fts) AS rank
+           FROM github_issues_fts f
+           JOIN github_issues g ON g.issue_key = f.issue_key
+           WHERE github_issues_fts MATCH ? AND g.state = 'closed'
+           ORDER BY rank ASC
+           LIMIT ?`
+        )
+        .all(ftsQuery, fetchCap);
+      const filtered = allowedSet
+        ? rows.filter((r) => allowedSet.has(String(r.repo || '').toLowerCase())).slice(0, limit)
+        : rows.slice(0, limit);
+      if (filtered.length > 0) {
+        return filtered.map((r) => ({ ...r, labels: safeJsonParse(r.labels_json, []) }));
+      }
+    } catch (_) {}
+  }
+
+  let closed = db
+    .prepare("SELECT * FROM github_issues WHERE state = 'closed' ORDER BY updated_at_ms DESC LIMIT 80")
+    .all()
+    .map((r) => ({ ...r, labels: safeJsonParse(r.labels_json, []) }));
+  if (allowedSet) {
+    closed = closed.filter((issue) => allowedSet.has(String(issue.repo || '').toLowerCase()));
+  }
+  if (closed.length === 0) return [];
+  const signals = extractSearchSignals(queryText);
+  const scored = [];
+  for (const issue of closed) {
+    let score = 0;
+    const titleLow = issue.title.toLowerCase();
+    const bodyLow = `${issue.body} ${issue.labels.join(' ')}`.toLowerCase();
+    for (const kw of signals.keywords) {
+      if (titleLow.includes(kw)) score += 24;
+      if (bodyLow.includes(kw)) score += 8;
+    }
+    for (const sym of signals.symbolMatches) {
+      if (titleLow.includes(sym) || bodyLow.includes(sym)) score += 20;
+    }
+    if (score > 0) scored.push({ issue, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map((x) => x.issue);
+}
+
+function scoreBugSimilarityOverlap(querySignals, candTitle, candBody = '') {
+  const titleLow = String(candTitle || '').toLowerCase();
+  const bodyLow = String(candBody || '').toLowerCase();
+  let titleHits = 0;
+  let totalHits = 0;
+  let symbolHits = 0;
+  for (const sym of querySignals.symbolMatches || []) {
+    if (sym.length >= 4 && (titleLow.includes(sym) || bodyLow.includes(sym))) symbolHits++;
+  }
+  for (const kw of (querySignals.keywords || []).slice(0, 12)) {
+    if (kw.length < 3) continue;
+    if (titleLow.includes(kw)) {
+      titleHits++;
+      totalHits++;
+    } else if (bodyLow.includes(kw)) {
+      totalHits++;
+    }
+  }
+  // Require meaningful signal: either >=2 title keyword hits, OR 1 title hit + 2 total hits, OR >=3 total hits, OR a code symbol hit + keyword
+  const strong = titleHits >= 2 || (titleHits >= 1 && totalHits >= 2) || totalHits >= 3 || (symbolHits >= 1 && totalHits >= 1);
+  const score = titleHits * 25 + totalHits * 8 + symbolHits * 20;
+  return { strong, score };
+}
+
+function findSimilarAndPastBugs(guildId, excludeThreadId, queryText, detectedApp = 'unknown', allowedGhRepos = null, opts = {}) {
+  const empty = { openThreads: [], openGh: [], pastThreads: [], closedGh: [], totalCount: 0 };
+  if (!db || !guildId || !queryText || String(queryText).trim().length < 10) return empty;
+
+  const excludeSet = new Set([String(excludeThreadId || ''), ...(opts.excludeThreadIds || []).map(String)].filter(Boolean));
+  const signals = extractSearchSignals(queryText);
+  if ((signals.keywords || []).length === 0 && (signals.symbolMatches || []).length === 0) return empty;
+
+  const sameAppOk = (t) => {
+    if (!detectedApp || detectedApp === 'unknown' || detectedApp === 'both' || detectedApp === 'auto') return true;
+    const tApp = resolveAppForThread(t.forum_id, `${t.title} ${t.starter_text} ${t.summary_card}`);
+    return tApp === 'unknown' || tApp === 'both' || tApp === detectedApp;
+  };
+
+  // 1. Similar open Discord threads
+  const openThreadCands = dbSearchOpenThreads(guildId, queryText, excludeThreadId, 8)
+    .filter((t) => !excludeSet.has(String(t.thread_id)) && sameAppOk(t))
+    .map((t) => ({ item: t, ...scoreBugSimilarityOverlap(signals, t.title, `${t.summary_card} ${t.starter_text}`) }))
+    .filter((x) => x.strong)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2)
+    .map((x) => x.item);
+
+  // 2. Similar open GitHub issues
+  const effRepos = Array.isArray(allowedGhRepos) ? allowedGhRepos : getAllowedReposForApp(detectedApp);
+  const openGhCands =
+    effRepos.length > 0
+      ? dbSearchOpenGithubIssues(queryText, 6, effRepos)
+          .map((g) => ({ item: g, ...scoreBugSimilarityOverlap(signals, g.title, g.body) }))
+          .filter((x) => x.strong)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 2)
+          .map((x) => x.item)
+      : [];
+
+  // 3. Previously FIXED / resolved Discord threads (full history via FTS5)
+  const pastThreadCands = dbSearchResolvedThreads(guildId, queryText, excludeThreadId, 8)
+    .filter((t) => {
+      if (excludeSet.has(String(t.thread_id)) || !sameAppOk(t)) return false;
+      const tags = Array.isArray(t.applied_tags) ? t.applied_tags : [];
+      return tags.some((x) => /^(fixed|resolved|solved|implemented|won'?t fix|wont fix)$/i.test(String(x).trim()));
+    })
+    .map((t) => ({ item: t, ...scoreBugSimilarityOverlap(signals, t.title, `${t.summary_card} ${t.starter_text}`) }))
+    .filter((x) => x.strong)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2)
+    .map((x) => x.item);
+
+  // 4. Previously closed GitHub issues
+  const closedGhCands =
+    effRepos.length > 0
+      ? dbSearchClosedGithubIssues(queryText, 6, effRepos)
+          .map((g) => ({ item: g, ...scoreBugSimilarityOverlap(signals, g.title, g.body) }))
+          .filter((x) => x.strong)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 2)
+          .map((x) => x.item)
+      : [];
+
+  return {
+    openThreads: openThreadCands,
+    openGh: openGhCands,
+    pastThreads: pastThreadCands,
+    closedGh: closedGhCands,
+    totalCount: openThreadCands.length + openGhCands.length + pastThreadCands.length + closedGhCands.length,
+  };
+}
+
+function formatSimilarAndPastBugsBlock(matches, compact = false) {
+  if (!matches || matches.totalCount === 0) return '';
+  const lines = [];
+  const openParts = [];
+  for (const t of matches.openThreads || []) {
+    openParts.push(`<#${t.thread_id}> (${truncate(t.title, compact ? 45 : 65)})`);
+  }
+  for (const g of matches.openGh || []) {
+    openParts.push(`[${g.issue_key}](<${g.html_url}>) (${truncate(g.title, compact ? 45 : 60)})`);
+  }
+  if (openParts.length > 0) {
+    lines.push(`• **Similar Open:** ${openParts.join(' • ')}`);
+  }
+
+  const pastParts = [];
+  for (const t of matches.pastThreads || []) {
+    const tagStr = (t.applied_tags || []).find((x) => /^(fixed|resolved|solved|implemented|won'?t fix|wont fix)$/i.test(String(x))) || 'FIXED';
+    pastParts.push(`<#${t.thread_id}> \`${tagStr}\` (${truncate(t.title, compact ? 45 : 65)})`);
+  }
+  for (const g of matches.closedGh || []) {
+    pastParts.push(`[${g.issue_key}](<${g.html_url}>) \`CLOSED\` (${truncate(g.title, compact ? 45 : 60)})`);
+  }
+  if (pastParts.length > 0) {
+    lines.push(`• **Seen Before:** ${pastParts.join(' • ')}`);
+  }
+  return truncate(lines.join('\n'), compact ? 480 : 980);
 }
 
 async function cascadeFixedNoticeToLinkedDuplicates(canonicalThread, tagName = 'FIXED') {
@@ -5432,14 +5648,18 @@ async function searchLocalRepos(repoChoice, searchText, mode = 'bug', maxTotalCh
 // ---------------------------------------------------------------------------
 const BUG_SYSTEM_PROMPT = [
   `You are a senior software engineer and bug-triage assistant for ${PROJECT_NAME}.`,
-  'You receive a Discord bug-report thread transcript, attached logs/screenshots, an optional DeepWiki semantic codebase analysis, and exact 1-based line-numbered source code files from the repository.',
+  'You receive a Discord bug-report thread transcript with speaker role tags (`[OP]`, `[DEV]`, `[MOD/ADMIN]`, `[MEMBER]`) and reply links (`↳ replying to #N`), attached logs/screenshots, an optional DeepWiki semantic codebase analysis, and exact 1-based line-numbered source code files from the repository.',
   '',
-  'Rules:',
-  '- Base your analysis strictly on the thread, attachments, DeepWiki findings, and provided source code. Never invent line numbers, file paths, or versions.',
-  '- STRICT FILE RELEVANCE: Only cite a file/line in `suspected_location` if it ACTUALLY implements the buggy logic. If the issue is network/ISP/VPN/OS-level OR the provided files do not contain the relevant code, simply write "None verified in provided files (likely network/ISP/OS-level or unindexed module)" — NEVER pad the list with unrelated files just to say they do not contain the bug!',
-  '- When code DOES match, cross-check DeepWiki against the numbered source lines (`123 | code...`) and cite exact repo, file path, and verified line numbers (e.g., `owner/repo — path/to/File.ext (Lines 142–156)`).',
-  '- In `code_fix`, show the exact buggy snippet and replacement clearly (`// Replace:` / `// With:`) using real symbols from the provided file. If no source code matched, set `code_fix` to "None".',
-  '- Keep EVERY field concise and mobile-scannable: 2–4 short bullet points max (under 500 chars per field except `code_fix`). Never repeat the same point across multiple fields.',
+  'CRITICAL RELIABILITY RULES:',
+  '- CHRONOLOGICAL OVERRIDE (LATEST CLARIFICATION WINS): Threads often start with an incomplete or misdiagnosed symptom and clarify later in the replies. Always summarize the **final clarified issue(s)** from the latest messages—NEVER contradict later clarifications with an outdated opening post.',
+  '- SPEAKER ROLES & TENTATIVE WORDING GUARD:',
+  '  - `[DEV]` speakers are linked codebase developers whose technical statements carry authority.',
+  '  - `[MOD/ADMIN]` speakers are non-dev moderators/admins helping with triage. Treat their technical comments as **triage notes / hypotheses for devs to verify** (e.g., "Mod noted this may not be supported yet — needs dev confirmation"), NEVER as confirmed codebase facts.',
+  '  - Whenever ANY speaker uses uncertain/tentative wording ("maybe", "I think", "probably", "not sure", "idk", "let me ask the team"), NEVER turn that guess into a definitive verdict or claim the issue is resolved/unsupported.',
+  '- MULTI-ISSUE THREADS: If the reporter mentions **2 or more distinct issues or questions** in the same thread (e.g., a real bug plus a separate feature/integration question), split them clearly as `**Issue 1 (Bug):** ...` and `**Issue 2 (Question / Expected Behavior):** ...` across `bug_summary`, `what_was_tried_status`, and `next_action`. If both are separate real bugs, add a short note in `next_action` suggesting staff split the second bug into its own thread.',
+  '- STRICT FILE RELEVANCE & ZERO UNVERIFIED LEAKS: Only cite a file path, class name, or method name in `suspected_location`, `next_action`, OR `code_fix` if it is **actually verified in the provided 1-based line-numbered source code** (`123 | code...`). If no provided local file implements the buggy logic, write "None verified in provided files (needs dev code inspection or likely network/OS/unsupported-feature issue)" in `suspected_location`, set `code_fix` to "None", and in `next_action` describe what devs should check **WITHOUT mentioning unverified filenames or method names from DeepWiki**.',
+  '- When local line-numbered code DOES match, cross-check DeepWiki against those numbered lines and cite exact repo, file path, and verified line numbers (e.g., `owner/repo — path/to/File.ext (Lines 142–156)`). In `code_fix`, show `// Replace:` and `// With:` using real symbols from the provided file.',
+  '- Keep EVERY field concise and mobile-scannable: 2–4 short bullet points max (under 550 chars per field except `code_fix`). Never repeat the same point across multiple fields.',
   '- Take applied forum tags into account if provided.',
   '- Every JSON value MUST be a single string (no nested objects). Escape all internal double quotes (\\") or use single quotes/backticks.',
   'Respond with ONLY a valid JSON object (no markdown fences, no commentary) with these exact string keys:',
@@ -7166,7 +7386,7 @@ async function runBackgroundTriage(threadId, isNewThread = false) {
 
   const fixedCandidates =
     tagInfo.forumKind === 'bug'
-      ? getRecentResolvedThreadsForAi(thread.guildId, thread.id, detectedApp, authorId, 16)
+      ? getRecentResolvedThreadsForAi(thread.guildId, thread.id, detectedApp, authorId, 16, fullContextText)
       : [];
   const fixedCandList = fixedCandidates.length
     ? fixedCandidates
@@ -7349,6 +7569,25 @@ async function runBackgroundTriage(threadId, isNewThread = false) {
         truncate(aiRegReason || 'Semantic regression match', 200)
       );
       log(`[REGRESSION HEADS-UP] #${thread.name} AI-verified match with previously FIXED <#${oldT.thread_id}>`);
+    }
+
+    // Quiet "Similar / Past Bugs" heads-up on new bug threads (works even when auto_tag is OFF or match isn't an exact duplicate!)
+    const postedRegressionAbove = Boolean(verifiedRegCand && !handledAsAutoDuplicate && !isNonBugInBugForum && tagInfo.forumKind === 'bug' && curRowForReg && !curRowForReg.regression_of_thread_id);
+    if (isNewThread && !handledAsAutoDuplicate && !postedConfirmCard && !postedRegressionAbove && !isNonBugInBugForum && tagInfo.forumKind === 'bug') {
+      const simMatches = findSimilarAndPastBugs(thread.guildId, thread.id, fullContextText, detectedApp, allowedGhRepos);
+      if (simMatches.totalCount > 0) {
+        const simBlock = formatSimilarAndPastBugsBlock(simMatches, true);
+        if (simBlock) {
+          await thread
+            .send({
+              content: `🔎 **Related / Past Bugs Found:**\n${simBlock}\n-# Heads-up only — thread stays open so devs can check if this is related or recurring.`,
+              flags: MessageFlags.SuppressNotifications,
+              allowedMentions: { parse: [] },
+            })
+            .catch(() => {});
+          log(`[SIMILAR BUGS HEADS-UP] #${thread.name}: ${simMatches.openThreads.length} open th, ${simMatches.openGh.length} open gh, ${simMatches.pastThreads.length} past th, ${simMatches.closedGh.length} closed gh`);
+        }
+      }
     }
 
     log(
@@ -27327,10 +27566,26 @@ async function generateThreadAnalysisReport(channel, mode, repoChoice, signal, o
   const combinedTranscriptForSearch = linkedCtx.combinedBlock
     ? `${transcript}\n\n${linkedCtx.combinedBlock}`
     : transcript;
+  const staffHighlights = buildStaffAndClarificationHighlights(records);
+  const deepwikiTranscript = buildPrioritizedDeepWikiContext(records, transcript, linkedCtx.combinedBlock);
   const deepwiki = skipDeepWiki
     ? { used: false, reposSucceeded: [], text: '', rawAnswers: [], results: [] }
-    : await queryDeepWiki(mode, effectiveRepoChoice, channel.name, combinedTranscriptForSearch, visualNotes, signal);
+    : await queryDeepWiki(mode, effectiveRepoChoice, channel.name, deepwikiTranscript, visualNotes, signal);
   throwIfAborted(signal);
+
+  const allowedGhReposForReport = getAllowedReposForApp(detectedApp !== 'unknown' ? detectedApp : inferSingleTrackedApp());
+  const similarPastBugs =
+    mode === 'bug' && channel.guildId
+      ? findSimilarAndPastBugs(
+          channel.guildId,
+          channel.id,
+          `${channel.name}\n${transcript.slice(0, 1800)}`,
+          detectedApp !== 'unknown' ? detectedApp : inferSingleTrackedApp(),
+          allowedGhReposForReport,
+          { excludeThreadIds: linkedCtx.linkedIds || [] }
+        )
+      : { openThreads: [], openGh: [], pastThreads: [], closedGh: [], totalCount: 0 };
+  const similarPastBlock = formatSimilarAndPastBugsBlock(similarPastBugs, false);
 
   const searchSeed = `${channel.name}\n${combinedTranscriptForSearch}\n${visualNotes}\n${deepwiki.text}`;
   const ghFull = await searchLocalRepos(effectiveRepoChoice, searchSeed, mode, MAX_TOTAL_CODE_CHARS, signal);
@@ -27354,7 +27609,10 @@ async function generateThreadAnalysisReport(channel, mode, repoChoice, signal, o
     `Attachments: ${atts.length} total, ${analyzed.length} analyzed, ${skipped.length} skipped\n` +
     `Repositories searched (local cache): ${ghFull.repoStatuses.join(' | ')}\n` +
     `DeepWiki MCP queried: ${deepwiki.used ? deepwiki.reposSucceeded.join(', ') : 'No result / unavailable'}\n\n` +
-    `TRANSCRIPT (oldest to newest):\n${transcript}\n\n` +
+    `TRANSCRIPT (oldest to newest; speaker roles [OP]/[DEV]/[MOD/ADMIN]/[MEMBER] & reply links included):\n${transcript}\n\n` +
+    (staffHighlights
+      ? `LATEST DEV & MOD NOTES (respect [DEV] authority; treat [MOD/ADMIN] comments & tentative wording as hypotheses for devs to confirm):\n${staffHighlights}\n\n`
+      : '') +
     (linkedCtx.combinedBlock
       ? `LINKED / MERGED DUPLICATE THREAD(S) CONTEXT (synthesize details from BOTH threads into one unified report!):\n${linkedCtx.combinedBlock}\n\n`
       : '') +
@@ -27436,17 +27694,21 @@ async function generateThreadAnalysisReport(channel, mode, repoChoice, signal, o
       }
     } else {
       summaryCardToSave = String(data.bug_summary || '').trim();
+      const bugFields = [
+        { name: 'Bug Summary', value: fieldText(data.bug_summary) },
+        { name: 'Device / Platform / Version', value: fieldText(data.device_platform_version) },
+        { name: 'Steps to Reproduce', value: fieldText(data.steps_to_reproduce, true) },
+        { name: 'What Was Tried / Current Status', value: fieldText(data.what_was_tried_status) },
+        { name: 'Suspected File & Line(s)', value: fieldText(data.suspected_location) },
+        { name: 'Next Action for Devs', value: fieldText(data.next_action) },
+      ];
+      if (similarPastBlock) {
+        bugFields.push({ name: 'Related / Past Bugs', value: fieldText(similarPastBlock) });
+      }
       embed = new EmbedBuilder()
         .setColor(0xe74c3c)
         .setTitle(truncate(`🐞 ${channel.name}`, 250))
-        .addFields(
-          { name: 'Bug Summary', value: fieldText(data.bug_summary) },
-          { name: 'Device / Platform / Version', value: fieldText(data.device_platform_version) },
-          { name: 'Steps to Reproduce', value: fieldText(data.steps_to_reproduce, true) },
-          { name: 'What Was Tried / Current Status', value: fieldText(data.what_was_tried_status) },
-          { name: 'Suspected File & Line(s)', value: fieldText(data.suspected_location) },
-          { name: 'Next Action for Devs', value: fieldText(data.next_action) }
-        )
+        .addFields(bugFields)
         .setFooter({ text: footerText })
         .setTimestamp();
 
@@ -27475,13 +27737,15 @@ async function generateThreadAnalysisReport(channel, mode, repoChoice, signal, o
       .join('\n\n---\n\n');
     summaryCardToSave = truncate(rawText, 800);
 
+    const fallbackBanner =
+      `> ⚠️ **Unverified DeepWiki-only fallback:** All LLM providers failed on this run, so this raw codebase analysis did **not** verify every reply or staff clarification. Re-run \`${cmdLabel}\` once AI providers recover.\n\n`;
     embed = new EmbedBuilder()
-      .setColor(mode === 'suggestion' ? 0x5865f2 : 0xe74c3c)
-      .setTitle(truncate(`${mode === 'suggestion' ? '💡 Dev Plan' : '🐞 Bug Analysis'}: ${channel.name}`, 250))
-      .setDescription(truncate(rawText, 4050))
+      .setColor(0xf39c12)
+      .setTitle(truncate(`⚠️ Unverified DeepWiki Fallback: ${channel.name}`, 250))
+      .setDescription(truncate(fallbackBanner + rawText, 4050))
       .setFooter({
         text: truncate(
-          `Analyzed ${records.length} msg${records.length === 1 ? '' : 's'} • DeepWiki MCP direct fallback${autoNote}`,
+          `Analyzed ${records.length} msg${records.length === 1 ? '' : 's'} • ⚠️ Unverified DeepWiki MCP fallback${autoNote}`,
           2000
         ),
       })
@@ -27893,6 +28157,12 @@ async function fetchThreadMessages(thread, signal, options = {}) {
   }
 
   const threadDbRowForAuthor = dbGetThread(thread.id);
+  const opId = getRealThreadAuthorId(thread, threadDbRowForAuthor);
+  const devUserIds = new Set(
+    (thread.guildId ? getTeamLinks(thread.guildId) : []).map((l) => String(l.discord_user_id))
+  );
+  const msgIdToIdx = new Map(collected.map((m, idx) => [m.id, idx]));
+
   const records = collected.map((m, i) => {
     const isSelf = Boolean(selfBotId && m.author.id === selfBotId);
     const isRelayedStarter = Boolean(
@@ -27906,10 +28176,36 @@ async function fetchThreadMessages(thread, signal, options = {}) {
       : isSelf
         ? `${client.user.username} (Bot)`
         : m.member?.displayName || m.author.globalName || m.author.username;
+
+    const effectiveAuthorId = isRelayedStarter ? (threadDbRowForAuthor?.author_id || null) : m.author.id;
+    let role = 'MEMBER';
+    if (isSelf && !isRelayedStarter) {
+      role = 'BOT';
+    } else if (isRelayedStarter || (opId && effectiveAuthorId && String(effectiveAuthorId) === String(opId))) {
+      role = 'OP';
+    } else if (effectiveAuthorId && devUserIds.has(String(effectiveAuthorId))) {
+      role = 'DEV';
+    } else {
+      const memberPerms =
+        (m.member && thread.permissionsFor ? thread.permissionsFor(m.member) : null) || m.member?.permissions || null;
+      if (isStaffMember(memberPerms)) role = 'MOD/ADMIN';
+    }
+
+    const refId = m.reference?.messageId || null;
+    const refIdx = refId != null && msgIdToIdx.has(refId) ? msgIdToIdx.get(refId) : null;
+    const refMsg = refIdx != null ? collected[refIdx] : null;
+    const replyToN = refIdx != null ? refIdx + 1 : null;
+    const replyToAuthor = refMsg
+      ? (refMsg.member?.displayName || refMsg.author?.globalName || refMsg.author?.username || '')
+      : '';
+
     return {
       n: i + 1,
-      authorId: isRelayedStarter ? (threadDbRowForAuthor?.author_id || null) : m.author.id,
+      authorId: effectiveAuthorId,
       author: displayAuthor,
+      role,
+      replyToN,
+      replyToAuthor,
       time: new Date(m.createdTimestamp).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
       content: combinedContent,
       attachments: isSelf && !isRelayedStarter
@@ -28174,10 +28470,61 @@ async function processAttachments(records, signal) {
   return all;
 }
 
+function buildStaffAndClarificationHighlights(records) {
+  const devLines = [];
+  const modLines = [];
+  for (const r of records || []) {
+    const clean = String(r.content || '').replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    const replyTag = r.replyToN ? ` (↳ #${r.replyToN})` : '';
+    const line = `- #${r.n} [${r.role}] ${r.author}${replyTag}: ${truncate(clean, 280)}`;
+    if (r.role === 'DEV') devLines.push(line);
+    else if (r.role === 'MOD/ADMIN') modLines.push(line);
+  }
+  const blocks = [];
+  if (devLines.length > 0) {
+    blocks.push(`Linked Developer Notes ([DEV] — verified codebase devs):\n${devLines.slice(-6).join('\n')}`);
+  }
+  if (modLines.length > 0) {
+    blocks.push(`Moderator / Admin Triage Notes ([MOD/ADMIN] — non-dev triage context/hypotheses; confirm with devs & respect tentative wording):\n${modLines.slice(-6).join('\n')}`);
+  }
+  return blocks.join('\n\n');
+}
+
+function buildPrioritizedDeepWikiContext(records, fullTranscript, linkedBlock = '') {
+  if (!Array.isArray(records) || records.length === 0) {
+    return trimMiddle(linkedBlock ? `${fullTranscript}\n\n${linkedBlock}` : fullTranscript, 3600);
+  }
+  if (fullTranscript.length <= 3200 && !linkedBlock) return fullTranscript;
+  const fmtRec = (r) => {
+    const replyTag = r.replyToN ? ` (↳ #${r.replyToN})` : '';
+    return `#${r.n} [${r.role || 'MEMBER'}] ${r.author}${replyTag}: ${truncate(String(r.content || '(no text)').replace(/\s+/g, ' '), 360)}`;
+  };
+  const parts = [];
+  // Always keep opening post (#1), all [DEV]/[MOD/ADMIN] clarifications, and the latest 8 messages (where clarifications land)
+  const pickedIds = new Set();
+  const addRec = (r) => {
+    if (r && !pickedIds.has(r.n)) {
+      pickedIds.add(r.n);
+      parts.push(fmtRec(r));
+    }
+  };
+  addRec(records[0]);
+  for (const r of records) {
+    if (r.role === 'DEV' || r.role === 'MOD/ADMIN') addRec(r);
+  }
+  for (const r of records.slice(-8)) addRec(r);
+  parts.sort((a, b) => Number((a.match(/^#(\d+)/) || [0, 0])[1]) - Number((b.match(/^#(\d+)/) || [0, 0])[1]));
+  const combined = parts.join('\n') + (linkedBlock ? `\n\nLINKED THREADS:\n${trimMiddle(linkedBlock, 900)}` : '');
+  return trimMiddle(combined, 3800);
+}
+
 function buildTranscript(records) {
   const lines = [];
   for (const r of records) {
-    lines.push(`#${r.n} [${r.time}] ${r.author}: ${r.content ? truncate(r.content, MAX_MESSAGE_CHARS) : '(no text)'}`);
+    const roleTag = r.role ? `[${r.role}] ` : '';
+    const replyTag = r.replyToN ? ` (↳ replying to #${r.replyToN}${r.replyToAuthor ? ` ${r.replyToAuthor}` : ''})` : '';
+    lines.push(`#${r.n} [${r.time}] ${roleTag}${r.author}${replyTag}: ${r.content ? truncate(r.content, MAX_MESSAGE_CHARS) : '(no text)'}`);
     for (const a of r.attachments) {
       let label;
       if (a.status === 'ok') {
