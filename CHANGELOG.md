@@ -1,5 +1,15 @@
 # Changelog
 
+## v12.28.0 (2026-12-27)
+
+- **Bug & Issue Similarity Search:** Added advanced database searching capabilities (`dbSearchClosedGithubIssues` and `findSimilarAndPastBugs`) to match current queries with past closed GitHub issues and similar open or resolved Discord threads.
+- **Improved Quota Dashboard Status:** Added an `🟠 Outage/Timeout` badge and specific filtering in quota tracking to prevent temporary network/timeout outages on a single congested provider from falsely depressing healthy background reserve metrics.
+- **Enhanced AI Context & Speaker Roles:** Updated AI prompts to include speaker role tags (`[OP]`, `[DEV]`, `[MOD/ADMIN]`, `[MEMBER]`) and reply links, along with strict chronological rules to prioritize latest thread clarifications.
+- **Stricter AI File Relevance & Multi-Issue Guidelines:** Added guidelines for AI analysis instructing it to cleanly separate multi-issue threads and strictly forbid citing unverified file paths or method names unless confirmed by local numbered code lines.
+- **Adjusted Failure Cooldown Timers:** Increased HTTP rate limit (HTTP 429) cooldowns from 90 seconds to 5 minutes, and general HTTP timeout/error cooldowns from 3 minutes to 10 minutes.
+- **Removed Deprecated Models:** Cleaned up default model lists by removing references to `openai/gpt-oss-20b` and `gpt-oss-20b`.
+- **Bot Version Bump:** Updated internal `BOT_VERSION` constant from `12.27.0` to `12.28.0`.
+
 All notable releases of **DevHelper** are documented here.
 
 ## v12.27.0 (2026-12-25)
