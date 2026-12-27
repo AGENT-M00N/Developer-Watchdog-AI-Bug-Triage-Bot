@@ -186,7 +186,6 @@ const DEFAULT_MODELS = {
   groq: [
     'openai/gpt-oss-120b',
     'qwen/qwen3.8-27b',
-    'openai/gpt-oss-20b',
   ],
   gemini: [
     ...(envClean(process.env.GEMINI_MODEL) ? [envClean(process.env.GEMINI_MODEL)] : []),
@@ -201,7 +200,6 @@ const DEFAULT_MODELS = {
 
 // Fast/lightweight model preferences (used for background triage & quick general Q&A to save heavy quota)
 const FAST_MODEL_HINTS = [
-  'gpt-oss-20b',
   'lightning',
   'flash-lite',
   'flash',
@@ -5805,11 +5803,11 @@ function applyFailureCooldown(key, err) {
   if (statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 404 || statusCode === 410) {
     setCooldown(key, 60 * 60 * 1000, `HTTP ${statusCode}`);
   } else if (statusCode === 429) {
-    setCooldown(key, 90 * 1000, 'HTTP 429 rate limit');
+    setCooldown(key, 5 * 60 * 1000, 'HTTP 429 rate limit');
   } else if (statusCode === 400 && /DEGRADED|cannot be invoked|overloaded|unavailable/i.test(msg)) {
     setCooldown(key, 60 * 60 * 1000, 'HTTP 400 DEGRADED model');
   } else if (statusCode >= 500 || /timed out|timeout|aborted due to timeout|TimeoutError/i.test(msg)) {
-    setCooldown(key, 3 * 60 * 1000, `HTTP ${statusCode || 'timeout'}`);
+    setCooldown(key, 10 * 60 * 1000, `HTTP ${statusCode || 'timeout'}`);
   }
 }
 
@@ -6044,6 +6042,19 @@ async function callGeminiRaw(parts, sysPrompt, jsonMode = true, ignoreCooldown =
           new Date().toISOString(),
           `[GEMINI] ${model} attempt ${attempt} failed: ${e.status || ''} ${String(e.message).slice(0, 300)}`
         );
+        const isBadImageErr =
+          e &&
+          e.status === 400 &&
+          /Unable to process input image|INVALID_ARGUMENT/i.test(String(e.message || '')) &&
+          parts.some((p) => p && p.inlineData);
+        if (isBadImageErr) {
+          const textOnlyParts = parts.filter((p) => !p || !p.inlineData);
+          if (textOnlyParts.length > 0) {
+            console.warn(new Date().toISOString(), `[GEMINI] ${model} rejected an image attachment — retrying text-only without inline media`);
+            parts = textOnlyParts;
+            continue;
+          }
+        }
         if (e && e.status === 503 && !timedOut && attempt === 1) {
           await sleep(2000, signal);
           continue;
@@ -6448,7 +6459,7 @@ async function analyzeWithFallback(
           // Circuit breaker: if 2 models in a row on this provider time out/5xx/429, skip rest of this provider immediately!
           if (consecutiveOutages >= 2 && mIdx + 1 < orderedModels.length) {
             for (let j = mIdx + 1; j < orderedModels.length; j++) {
-              setCooldown(`${provider.name}:${orderedModels[j]}`, 3 * 60 * 1000, 'provider timeout breaker');
+              setCooldown(`${provider.name}:${orderedModels[j]}`, 10 * 60 * 1000, 'provider timeout breaker');
             }
             console.warn(
               new Date().toISOString(),
@@ -10674,8 +10685,8 @@ async function runPostIntakeDuplicateCheck(thread, transcript, signal = null) {
     await pollAllIssues(false).catch(() => {});
   }
 
-  const fullCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, false, fullContextText);
-  const compactCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, true, fullContextText);
+  const fullCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, false, fullText);
+  const compactCat = buildOpenCatalogForAi(thread.guildId, thread.id, detectedApp, allowedGhRepos, true, fullText);
 
   const needsDeferredTriageTags = Boolean(
     !row.last_triaged_at_ms && canAutoTouchTags(row).allowed && tagInfo.availableTags.length > 0
@@ -11495,6 +11506,10 @@ async function promptOpForCommunityFix(message, tagInfo) {
   if (!opId || message.author.id === opId) return false;
   if (row && row.quick_fix_msg_id) return false;
 
+  // Hard guard: never treat questions or short casual replies as a community Quick Fix!
+  const cleanMsg = String(message.cleanContent || '').replace(/<@!?\d+>|<#\d+>/g, '').trim();
+  if (cleanMsg.length < 28 || /\?\s*$/.test(cleanMsg)) return false;
+
   rememberAiWorkaroundMsg(message.id);
 
   const now = Date.now();
@@ -11895,7 +11910,8 @@ async function analyzeForumThreadMessageWithAi(message, tagInfo, { isStaff, isTh
   const allowedIntents = ['none'];
   if (canOpFixed && !hasAttachments) allowedIntents.push('op_confirmed_fixed');
   if (canReopen || hasPendingOpFixed) allowedIntents.push('still_broken');
-  if (canHelperFix) allowedIntents.push('helper_workaround');
+  const looksLikeQuestionOrShort = rawText.length < 28 || /\?\s*$/.test(rawText);
+  if (canHelperFix && !looksLikeQuestionOrShort) allowedIntents.push('helper_workaround');
   if (canDupDispute) allowedIntents.push('dup_dispute');
   if (canStaffStatus && tagInfo.forumKind === 'bug') allowedIntents.push('staff_fixed', 'staff_in_progress');
   if (canStaffStatus && tagInfo.forumKind === 'suggestion') allowedIntents.push('staff_implemented', 'staff_planned');
