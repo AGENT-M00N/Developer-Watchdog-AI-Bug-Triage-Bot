@@ -20,13 +20,15 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ---
 
 <!-- AUTO:LATEST_CHANGES:START -->
-### What's New in `v12.27.0` (2026-12-25)
+### What's New in `v12.28.0` (2026-12-27)
 
-- **Built-In Dark-Mode Web Control Dashboard (`/dashboard`):** Zero-dependency HTTP dashboard with 15-minute single-use magic login links, 7 live tabs, and pickers for **Primary Bug & Suggestions Forums**, **Monitored Chat Channels**, **Excluded Channels/Forums**, **Bug Ticket Category & Keywords**, **Alert/Confirm/Log Channels**, and **Dev Ping Role**.
-- **Ticket-as-Bug-Report Tracking (`ticket_bug_tracking`):** Servers using ticket bots can track bug-report text channels under a chosen category and/or channel-name keywords (e.g. `bug-`, `ticket-bug`) — unlocking `/bugsummary`, `/verifybug`, `/createissue`, `/assist`, and Dashboard visibility right inside tickets.
-- **Zero-AI Chat Pre-Filter + Per-Channel Counters (`general_ai_prefilter`, default `ON`):** Skips casual small talk before calling AI in monitored chat channels and tracks live per-channel AI-passed, AI-skipped, FAQ-hit, and bug-offer stats in the Dashboard.
-- **Security Hardening:** Strictly locks `/selfedit` and `/backup` to `.env` `BOT_OWNER_ID` (removes first-Admin claim loophole, defaults `/backup include_salt` to `False`), adds optional `ALLOWED_GUILD_IDS`, makes `STATUS_SECRET` header-only, auto-generates a `0o600` `.bot-secret.key` if `BOT_SECRET_KEY` is unset, and blocks prompt-injected AI Quick-Fix auto-pins by default (`ai_custom_quickfix: OFF`).
-- **Performance & Scale:** Two-pass low-RAM `searchLocalRepos`, capacity-weighted `/quota` headroom math, transactional SQLite writes, weekly log/cache retention (`db_retention_days`, default `60`, `0` = forever), `25s` `/assist` debounce, and reserved manual job slots.
+- **Bug & Issue Similarity Search:** Added advanced database searching capabilities (`dbSearchClosedGithubIssues` and `findSimilarAndPastBugs`) to match current queries with past closed GitHub issues and similar open or resolved Discord threads.
+- **Improved Quota Dashboard Status:** Added an `🟠 Outage/Timeout` badge and specific filtering in quota tracking to prevent temporary network/timeout outages on a single congested provider from falsely depressing healthy background reserve metrics.
+- **Enhanced AI Context & Speaker Roles:** Updated AI prompts to include speaker role tags (`[OP]`, `[DEV]`, `[MOD/ADMIN]`, `[MEMBER]`) and reply links, along with strict chronological rules to prioritize latest thread clarifications.
+- **Stricter AI File Relevance & Multi-Issue Guidelines:** Added guidelines for AI analysis instructing it to cleanly separate multi-issue threads and strictly forbid citing unverified file paths or method names unless confirmed by local numbered code lines.
+- **Adjusted Failure Cooldown Timers:** Increased HTTP rate limit (HTTP 429) cooldowns from 90 seconds to 5 minutes, and general HTTP timeout/error cooldowns from 3 minutes to 10 minutes.
+- **Removed Deprecated Models:** Cleaned up default model lists by removing references to `openai/gpt-oss-20b` and `gpt-oss-20b`.
+- **Bot Version Bump:** Updated internal `BOT_VERSION` constant from `12.27.0` to `12.28.0`.
 <!-- AUTO:LATEST_CHANGES:END -->
 
 ---
