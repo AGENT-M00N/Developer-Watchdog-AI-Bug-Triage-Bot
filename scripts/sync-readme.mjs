@@ -83,6 +83,10 @@ const toggleRows = [
   toggles.map((t) => `\`${t.key}\``).join(' • '),
 ].join('\n');
 
+// Auto-repair broken SQLite WAL + FTS5 Shields.io badge (unescaped '+' breaks img.shields.io)
+const fixedSqliteBadgeUrl = 'https://img.shields.io/badge/SQLite-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white';
+readme = readme.replace(/https:\/\/img\.shields\.io\/badge\/SQLite[^)"'\s]+/g, fixedSqliteBadgeUrl);
+
 readme = replaceBlock(readme, 'VERSION', `# DevHelper (\`v${version}\`)`);
 readme = replaceBlock(readme, 'COMMANDS', cmdRows);
 readme = replaceBlock(readme, 'TOGGLES', toggleRows);
