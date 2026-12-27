@@ -125,7 +125,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.28.0';
+const BOT_VERSION = '12.29.0';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -4346,6 +4346,12 @@ function scoreBugSimilarityOverlap(querySignals, candTitle, candBody = '') {
   return { strong, score };
 }
 
+const DISCORD_SNOWFLAKE_RE = /^\d{15,22}$/;
+
+function isValidThreadRowForSimilarity(t) {
+  return Boolean(t && DISCORD_SNOWFLAKE_RE.test(String(t.thread_id || '').trim()));
+}
+
 function findSimilarAndPastBugs(guildId, excludeThreadId, queryText, detectedApp = 'unknown', allowedGhRepos = null, opts = {}) {
   const empty = { openThreads: [], openGh: [], pastThreads: [], closedGh: [], totalCount: 0 };
   if (!db || !guildId || !queryText || String(queryText).trim().length < 10) return empty;
@@ -4360,11 +4366,11 @@ function findSimilarAndPastBugs(guildId, excludeThreadId, queryText, detectedApp
     return tApp === 'unknown' || tApp === 'both' || tApp === detectedApp;
   };
 
-  // 1. Similar open Discord threads
+  // 1. Similar open Discord threads (strict valid snowflake IDs only)
   const openThreadCands = dbSearchOpenThreads(guildId, queryText, excludeThreadId, 8)
-    .filter((t) => !excludeSet.has(String(t.thread_id)) && sameAppOk(t))
+    .filter((t) => isValidThreadRowForSimilarity(t) && !excludeSet.has(String(t.thread_id)) && sameAppOk(t))
     .map((t) => ({ item: t, ...scoreBugSimilarityOverlap(signals, t.title, `${t.summary_card} ${t.starter_text}`) }))
-    .filter((x) => x.strong)
+    .filter((x) => x.strong && x.score >= 42)
     .sort((a, b) => b.score - a.score)
     .slice(0, 2)
     .map((x) => x.item);
@@ -4375,21 +4381,21 @@ function findSimilarAndPastBugs(guildId, excludeThreadId, queryText, detectedApp
     effRepos.length > 0
       ? dbSearchOpenGithubIssues(queryText, 6, effRepos)
           .map((g) => ({ item: g, ...scoreBugSimilarityOverlap(signals, g.title, g.body) }))
-          .filter((x) => x.strong)
+          .filter((x) => x.strong && x.score >= 42)
           .sort((a, b) => b.score - a.score)
           .slice(0, 2)
           .map((x) => x.item)
       : [];
 
-  // 3. Previously FIXED / resolved Discord threads (full history via FTS5)
+  // 3. Previously FIXED / resolved Discord threads (full history via FTS5, strict valid snowflake IDs only)
   const pastThreadCands = dbSearchResolvedThreads(guildId, queryText, excludeThreadId, 8)
     .filter((t) => {
-      if (excludeSet.has(String(t.thread_id)) || !sameAppOk(t)) return false;
+      if (!isValidThreadRowForSimilarity(t) || excludeSet.has(String(t.thread_id)) || !sameAppOk(t)) return false;
       const tags = Array.isArray(t.applied_tags) ? t.applied_tags : [];
       return tags.some((x) => /^(fixed|resolved|solved|implemented|won'?t fix|wont fix)$/i.test(String(x).trim()));
     })
     .map((t) => ({ item: t, ...scoreBugSimilarityOverlap(signals, t.title, `${t.summary_card} ${t.starter_text}`) }))
-    .filter((x) => x.strong)
+    .filter((x) => x.strong && x.score >= 42)
     .sort((a, b) => b.score - a.score)
     .slice(0, 2)
     .map((x) => x.item);
@@ -4399,7 +4405,7 @@ function findSimilarAndPastBugs(guildId, excludeThreadId, queryText, detectedApp
     effRepos.length > 0
       ? dbSearchClosedGithubIssues(queryText, 6, effRepos)
           .map((g) => ({ item: g, ...scoreBugSimilarityOverlap(signals, g.title, g.body) }))
-          .filter((x) => x.strong)
+          .filter((x) => x.strong && x.score >= 42)
           .sort((a, b) => b.score - a.score)
           .slice(0, 2)
           .map((x) => x.item)
@@ -4414,14 +4420,71 @@ function findSimilarAndPastBugs(guildId, excludeThreadId, queryText, detectedApp
   };
 }
 
+async function refineSimilarAndPastBugsWithAi(thread, queryText, matches, signal = null) {
+  if (!matches || matches.totalCount === 0) return matches;
+  if (!hasBackgroundBudget() || (!runtime.ai && runtime.codingEndpoints.length === 0)) return matches;
+
+  const entries = [];
+  for (const t of matches.openThreads || []) {
+    entries.push({ kind: 'open_thread', id: String(t.thread_id), title: truncate(t.title, 100), snippet: truncate(t.summary_card || t.starter_text || '', 160), ref: t });
+  }
+  for (const g of matches.openGh || []) {
+    entries.push({ kind: 'open_gh', id: String(g.issue_key), title: truncate(g.title, 100), snippet: truncate(g.body || '', 160), ref: g });
+  }
+  for (const t of matches.pastThreads || []) {
+    entries.push({ kind: 'past_thread', id: String(t.thread_id), title: truncate(t.title, 100), snippet: truncate(t.summary_card || t.starter_text || '', 160), ref: t });
+  }
+  for (const g of matches.closedGh || []) {
+    entries.push({ kind: 'closed_gh', id: String(g.issue_key), title: truncate(g.title, 100), snippet: truncate(g.body || '', 160), ref: g });
+  }
+  if (entries.length === 0) return matches;
+
+  const candLines = entries.map((e, idx) => `${idx + 1}. [${e.kind}] ${e.id} — "${e.title}"${e.snippet ? ` | ${e.snippet}` : ''}`).join('\n');
+  const prompt =
+    `Current Thread: "${thread.name}"\n` +
+    `Issue Context:\n${trimMiddle(String(queryText || ''), 1200)}\n\n` +
+    `Candidate Similar/Past Issues (keep ONLY entries that share the SAME subsystem/root cause or directly relate to the same user workflow — drop generic/unrelated matches like downloads or device-switching if unrelated):\n${candLines}\n\n` +
+    `Return ONLY valid JSON: {"keep_ids": ["id1", "id2"]}`;
+
+  try {
+    const res = await analyzeWithFallback(
+      'Filter candidate bug reports to keep ONLY genuinely related issues (same subsystem, workflow, or root cause). Drop unrelated noise. Return ONLY JSON.',
+      prompt,
+      prompt,
+      [],
+      signal,
+      true,
+      'fast'
+    );
+    const parsed = parseSummary(res.text);
+    const keepList = Array.isArray(parsed?.keep_ids) ? parsed.keep_ids.map(String) : null;
+    if (!keepList) return matches;
+    const keepSet = new Set(keepList);
+    // If AI drops everything on a noisy candidate set, fall back to original matches rather than hiding all history
+    if (keepSet.size === 0) return matches;
+
+    const openThreads = (matches.openThreads || []).filter((t) => keepSet.has(String(t.thread_id)));
+    const openGh = (matches.openGh || []).filter((g) => keepSet.has(String(g.issue_key)));
+    const pastThreads = (matches.pastThreads || []).filter((t) => keepSet.has(String(t.thread_id)));
+    const closedGh = (matches.closedGh || []).filter((g) => keepSet.has(String(g.issue_key)));
+    const totalCount = openThreads.length + openGh.length + pastThreads.length + closedGh.length;
+    if (totalCount === 0) return matches;
+    return { openThreads, openGh, pastThreads, closedGh, totalCount };
+  } catch (_) {
+    return matches;
+  }
+}
+
 function formatSimilarAndPastBugsBlock(matches, compact = false) {
   if (!matches || matches.totalCount === 0) return '';
   const lines = [];
   const openParts = [];
   for (const t of matches.openThreads || []) {
+    if (!isValidThreadRowForSimilarity(t)) continue;
     openParts.push(`<#${t.thread_id}> (${truncate(t.title, compact ? 45 : 65)})`);
   }
   for (const g of matches.openGh || []) {
+    if (!g || !g.issue_key) continue;
     openParts.push(`[${g.issue_key}](<${g.html_url}>) (${truncate(g.title, compact ? 45 : 60)})`);
   }
   if (openParts.length > 0) {
@@ -4430,10 +4493,12 @@ function formatSimilarAndPastBugsBlock(matches, compact = false) {
 
   const pastParts = [];
   for (const t of matches.pastThreads || []) {
+    if (!isValidThreadRowForSimilarity(t)) continue;
     const tagStr = (t.applied_tags || []).find((x) => /^(fixed|resolved|solved|implemented|won'?t fix|wont fix)$/i.test(String(x))) || 'FIXED';
     pastParts.push(`<#${t.thread_id}> \`${tagStr}\` (${truncate(t.title, compact ? 45 : 65)})`);
   }
   for (const g of matches.closedGh || []) {
+    if (!g || !g.issue_key) continue;
     pastParts.push(`[${g.issue_key}](<${g.html_url}>) \`CLOSED\` (${truncate(g.title, compact ? 45 : 60)})`);
   }
   if (pastParts.length > 0) {
@@ -5657,7 +5722,7 @@ const BUG_SYSTEM_PROMPT = [
   '  - `[MOD/ADMIN]` speakers are non-dev moderators/admins helping with triage. Treat their technical comments as **triage notes / hypotheses for devs to verify** (e.g., "Mod noted this may not be supported yet — needs dev confirmation"), NEVER as confirmed codebase facts.',
   '  - Whenever ANY speaker uses uncertain/tentative wording ("maybe", "I think", "probably", "not sure", "idk", "let me ask the team"), NEVER turn that guess into a definitive verdict or claim the issue is resolved/unsupported.',
   '- MULTI-ISSUE THREADS: If the reporter mentions **2 or more distinct issues or questions** in the same thread (e.g., a real bug plus a separate feature/integration question), split them clearly as `**Issue 1 (Bug):** ...` and `**Issue 2 (Question / Expected Behavior):** ...` across `bug_summary`, `what_was_tried_status`, and `next_action`. If both are separate real bugs, add a short note in `next_action` suggesting staff split the second bug into its own thread.',
-  '- STRICT FILE RELEVANCE & ZERO UNVERIFIED LEAKS: Only cite a file path, class name, or method name in `suspected_location`, `next_action`, OR `code_fix` if it is **actually verified in the provided 1-based line-numbered source code** (`123 | code...`). If no provided local file implements the buggy logic, write "None verified in provided files (needs dev code inspection or likely network/OS/unsupported-feature issue)" in `suspected_location`, set `code_fix` to "None", and in `next_action` describe what devs should check **WITHOUT mentioning unverified filenames or method names from DeepWiki**.',
+  '- STRICT FILE RELEVANCE & ZERO UNVERIFIED LEAKS: Only cite a file path, class name, or method name in `suspected_location`, `next_action`, OR `code_fix` if it is **actually verified in the provided 1-based line-numbered source code** (`123 | code...`). If no provided local file implements the buggy logic, write "None verified in provided files (needs dev code inspection or likely network/OS/unsupported-feature issue)" in `suspected_location`, set `code_fix` to "None", and in `next_action` give **3 concrete triage steps** (1. confirm whether the feature/URI format is supported or needs dev code inspection; 2. ask for exact error/log/repro steps if missing; 3. recommend splitting multi-issue threads or marking `question`/`won't fix` if unsupported) **WITHOUT mentioning unverified filenames or method names from DeepWiki**.',
   '- When local line-numbered code DOES match, cross-check DeepWiki against those numbered lines and cite exact repo, file path, and verified line numbers (e.g., `owner/repo — path/to/File.ext (Lines 142–156)`). In `code_fix`, show `// Replace:` and `// With:` using real symbols from the provided file.',
   '- Keep EVERY field concise and mobile-scannable: 2–4 short bullet points max (under 550 chars per field except `code_fix`). Never repeat the same point across multiple fields.',
   '- Take applied forum tags into account if provided.',
@@ -27574,7 +27639,7 @@ async function generateThreadAnalysisReport(channel, mode, repoChoice, signal, o
   throwIfAborted(signal);
 
   const allowedGhReposForReport = getAllowedReposForApp(detectedApp !== 'unknown' ? detectedApp : inferSingleTrackedApp());
-  const similarPastBugs =
+  const rawSimilarPastBugs =
     mode === 'bug' && channel.guildId
       ? findSimilarAndPastBugs(
           channel.guildId,
@@ -27585,6 +27650,10 @@ async function generateThreadAnalysisReport(channel, mode, repoChoice, signal, o
           { excludeThreadIds: linkedCtx.linkedIds || [] }
         )
       : { openThreads: [], openGh: [], pastThreads: [], closedGh: [], totalCount: 0 };
+  const similarPastBugs =
+    rawSimilarPastBugs.totalCount > 0
+      ? await refineSimilarAndPastBugsWithAi(channel, `${channel.name}\n${transcript.slice(0, 1400)}`, rawSimilarPastBugs, signal)
+      : rawSimilarPastBugs;
   const similarPastBlock = formatSimilarAndPastBugsBlock(similarPastBugs, false);
 
   const searchSeed = `${channel.name}\n${combinedTranscriptForSearch}\n${visualNotes}\n${deepwiki.text}`;
