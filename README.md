@@ -3,7 +3,7 @@
 </p>
 
 <!-- AUTO:VERSION:START -->
-# DevHelper (`v12.27.0`)
+# DevHelper (`v12.28.0`)
 <!-- AUTO:VERSION:END -->
 
 ![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
