@@ -1,5 +1,13 @@
 # Changelog
 
+## v12.29.0 (2026-12-27)
+
+- **Version Update:** Updated `BOT_VERSION` from `12.28.0` to `12.29.0`.
+- **Bug Similarity Filtering:** Added strict validation for Discord snowflake IDs (`DISCORD_SNOWFLAKE_RE` and `isValidThreadRowForSimilarity`) when searching for open and past bug threads.
+- **Similarity Thresholds:** Enforced a minimum similarity score of `42` for candidate bug reports across open threads, open GitHub issues, past resolved threads, and closed GitHub issues.
+- **AI-Refined Bug Matches:** Added a new helper function (`refineSimilarAndPastBugsWithAi`) to filter candidate similar and past bug reports using AI, ensuring only genuinely related issues sharing the same subsystem or root cause are kept.
+- **Enhanced Triage Instructions:** Updated the bug system prompt to mandate three concrete triage steps when local source code files do not match the reported issue.
+
 ## v12.28.0 (2026-12-27)
 
 - **Bug & Issue Similarity Search:** Added advanced database searching capabilities (`dbSearchClosedGithubIssues` and `findSimilarAndPastBugs`) to match current queries with past closed GitHub issues and similar open or resolved Discord threads.

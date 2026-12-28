@@ -3,12 +3,12 @@
 </p>
 
 <!-- AUTO:VERSION:START -->
-# DevHelper (`v12.28.0`)
+# DevHelper (`v12.29.0`)
 <!-- AUTO:VERSION:END -->
 
 ![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
 ![Discord.js v14](https://img.shields.io/badge/Discord.js-v14-5865F2?logo=discord&logoColor=white)
-![SQLite WAL + FTS5](https://img.shields.io/badge/SQLite-WAL_FTS5-003B57?logo=sqlite&logoColor=white)
+![SQLite WAL + FTS5](https://img.shields.io/static/v1?label=SQLite&message=WAL%20%2B%20FTS5&color=003B57&logo=sqlite&logoColor=white)
 ![License AGPLv3](https://img.shields.io/badge/License-AGPLv3-blue)
 
 An autonomous, self-hosted Discord developer watchdog, AI bug-triage assistant, **built-in Web Control Dashboard**, and **two-way GitHub-synced** support bot built on **Node.js v24+** and **Discord.js v14**.
@@ -20,14 +20,13 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ---
 
 <!-- AUTO:LATEST_CHANGES:START -->
-### What's New in `v12.28.0` (2026-12-27)
+### What's New in `v12.29.0` (2026-12-27)
 
-- **Version Bump:** Updated the bot version constant from `v12.27.0` to `v12.28.0`.
-- **Enhanced Quota Dashboard & Outage Handling:** Added a distinct `🟠 Outage/Timeout` badge for temporary 5xx/timeout provider errors and updated quota calculations so congested providers do not drag down healthy ones.
-- **Improved Bug Similarity Search:** Added `dbSearchClosedGithubIssues` and `findSimilarAndPastBugs` helpers to surface similar open/past Discord threads and GitHub issues based on FTS5 matches and keyword overlap.
-- **Speaker-Aware AI Prompts:** Updated AI prompt rules to parse speaker roles (`[DEV]`, `[MOD/ADMIN]`, `[OP]`) and handle multi-issue threads and chronological corrections accurately.
-- **Stricter AI File Citation Rules:** Enforced zero unverified file/method leaks by requiring local source line verification before citing file paths or providing code fixes.
-- **Extended Failure Cooldowns:** Increased HTTP 429 rate limit cooldowns from 90 seconds to 5 minutes, and timeout/HTTP error cooldowns from 3 minutes to 10 minutes.
+- **Version Update:** Updated `BOT_VERSION` from `12.28.0` to `12.29.0`.
+- **Bug Similarity Filtering:** Added strict validation for Discord snowflake IDs (`DISCORD_SNOWFLAKE_RE` and `isValidThreadRowForSimilarity`) when searching for open and past bug threads.
+- **Similarity Thresholds:** Enforced a minimum similarity score of `42` for candidate bug reports across open threads, open GitHub issues, past resolved threads, and closed GitHub issues.
+- **AI-Refined Bug Matches:** Added a new helper function (`refineSimilarAndPastBugsWithAi`) to filter candidate similar and past bug reports using AI, ensuring only genuinely related issues sharing the same subsystem or root cause are kept.
+- **Enhanced Triage Instructions:** Updated the bug system prompt to mandate three concrete triage steps when local source code files do not match the reported issue.
 <!-- AUTO:LATEST_CHANGES:END -->
 
 ---
