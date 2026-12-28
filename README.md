@@ -3,7 +3,7 @@
 </p>
 
 <!-- AUTO:VERSION:START -->
-# DevHelper (`v12.29.0`)
+# DevHelper (`v12.29.1`)
 <!-- AUTO:VERSION:END -->
 
 ![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
@@ -20,13 +20,10 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ---
 
 <!-- AUTO:LATEST_CHANGES:START -->
-### What's New in `v12.29.0` (2026-12-27)
+### What's New in `v12.29.1` (2026-12-28)
 
-- **Version Update:** Updated `BOT_VERSION` from `12.28.0` to `12.29.0`.
-- **Bug Similarity Filtering:** Added strict validation for Discord snowflake IDs (`DISCORD_SNOWFLAKE_RE` and `isValidThreadRowForSimilarity`) when searching for open and past bug threads.
-- **Similarity Thresholds:** Enforced a minimum similarity score of `42` for candidate bug reports across open threads, open GitHub issues, past resolved threads, and closed GitHub issues.
-- **AI-Refined Bug Matches:** Added a new helper function (`refineSimilarAndPastBugsWithAi`) to filter candidate similar and past bug reports using AI, ensuring only genuinely related issues sharing the same subsystem or root cause are kept.
-- **Enhanced Triage Instructions:** Updated the bug system prompt to mandate three concrete triage steps when local source code files do not match the reported issue.
+- **Bot Version Bump:** Updated the internal `BOT_VERSION` constant in `index.js` from `12.29.0` to `12.29.1`.
+- **Bug System Prompt Refinement:** Fixed an unescaped single quote in the third triage step of the system prompt (`won\'t fix` instead of `won't fix`).
 <!-- AUTO:LATEST_CHANGES:END -->
 
 ---

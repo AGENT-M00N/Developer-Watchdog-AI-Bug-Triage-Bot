@@ -1,5 +1,10 @@
 # Changelog
 
+## v12.29.1 (2026-12-28)
+
+- **Bot Version Bump:** Updated the internal `BOT_VERSION` constant in `index.js` from `12.29.0` to `12.29.1`.
+- **Bug System Prompt Refinement:** Fixed an unescaped single quote in the third triage step of the system prompt (`won\'t fix` instead of `won't fix`).
+
 ## v12.29.0 (2026-12-27)
 
 - **Version Update:** Updated `BOT_VERSION` from `12.28.0` to `12.29.0`.
