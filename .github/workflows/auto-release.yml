@@ -53,7 +53,21 @@ jobs:
           git add README.md CHANGELOG.md
           if ! git diff --cached --quiet; then
             git commit -m "docs: auto-sync README & CHANGELOG for ${{ steps.ver.outputs.tag }} [skip deploy]"
-            git push
+            PUSHED=false
+            for i in 1 2 3; do
+              git fetch origin main --tags
+              if git rebase origin/main && git push origin HEAD:main; then
+                PUSHED=true
+                break
+              fi
+              git rebase --abort 2>/dev/null || true
+              echo "Push raced with another workflow (attempt $i/3) — retrying..."
+              sleep 3
+            done
+            if [ "$PUSHED" != "true" ]; then
+              echo "Failed to push README.md/CHANGELOG.md after 3 attempts"
+              exit 1
+            fi
           else
             echo "No README.md or CHANGELOG.md changes to commit."
           fi
