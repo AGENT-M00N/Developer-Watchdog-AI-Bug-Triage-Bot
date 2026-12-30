@@ -1,5 +1,13 @@
 # Changelog
 
+## v12.30.0 (2026-12-30)
+
+- **Version Update:** Bumped the bot version string from `v12.29.1` to `v12.30.0`.
+- **Database Schema & Tables:** Added support for new SQLite tables (`dev_updates`, `staff_macros`, `ticket_panels`, `tickets`, and `release_retests`) alongside new quota limit tracking columns.
+- **Support & Ticket System Configuration:** Added new runtime configuration options for ticket HTML transcripts, automated update responders, support hours management with custom away notices, and public board functionality.
+- **Enhanced Channel Permissions & Overrides:** Introduced explicit channel inclusions (`includedChannelsByGuild`), private developer channels, and public update channels with protection checks against category purging.
+- **Rate Limit & Quota Adjustments:** Updated rate limit handling for Groq Free limits and dynamic request capacity checks from live provider headers.
+
 ## v12.29.1 (2026-12-28)
 
 - **Bot Version Bump:** Updated the internal `BOT_VERSION` constant in `index.js` from `12.29.0` to `12.29.1`.
