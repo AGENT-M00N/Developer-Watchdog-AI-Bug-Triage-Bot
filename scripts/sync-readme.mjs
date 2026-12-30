@@ -5,7 +5,7 @@ function git(args, allowFail = true) {
   try {
     return execFileSync('git', args, {
       encoding: 'utf8',
-      maxBuffer: 20 * 1024 * 1024,
+      maxBuffer: 30 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
   } catch (err) {
@@ -66,6 +66,41 @@ function getBlock(text, marker) {
   return text.slice(sIdx + start.length, eIdx).trim();
 }
 
+function extractChangelogSection(changelogText, ver) {
+  const esc = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(^|\\n)(## v${esc} \\([^\\n]*\\)\\n[\\s\\S]*?)(?=\\n## v\\d+\\.|$)`);
+  const match = changelogText.match(re);
+  return match ? match[2].trim() : '';
+}
+
+function upsertChangelogSection(changelogText, ver, entry) {
+  const esc = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(^|\\n)## v${esc} \\([^\\n]*\\)\\n[\\s\\S]*?(?=\\n## v\\d+\\.|$)`);
+  if (re.test(changelogText)) {
+    return changelogText.replace(re, (_, lead) => `${lead}${entry.trimEnd()}\n`);
+  }
+  const headerEnd = changelogText.indexOf('\n\n');
+  return headerEnd !== -1
+    ? changelogText.slice(0, headerEnd + 2) + entry + changelogText.slice(headerEnd + 2)
+    : changelogText.trimEnd() + '\n\n' + entry;
+}
+
+function looksTruncatedNotes(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return true;
+  const lines = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^#{1,4}\s+/.test(l));
+  if (lines.length === 0) return true;
+  const lastLine = lines[lines.length - 1];
+  // Cut off mid-sentence (no terminal punctuation) or unclosed markdown formatting
+  if (!/[.!?)"'`\]]$/.test(lastLine)) return true;
+  const backticks = (clean.match(/`/g) || []).length;
+  if (backticks % 2 !== 0) return true;
+  return false;
+}
+
 // Build Markdown tables
 const cmdRows = [
   `**${slashCmds.length} Slash Commands** & **${ctxCmds.length} Right-Click Message Apps** *(auto-synced from \`index.js\`)*:`,
@@ -123,34 +158,107 @@ const existingChangelog = fs.existsSync('CHANGELOG.md')
   ? fs.readFileSync('CHANGELOG.md', 'utf8')
   : '# Changelog\n\nAll notable releases of **DevHelper** are documented here.\n\n';
 const latestChangesBlock = getBlock(readme, 'LATEST_CHANGES');
+const existingVersionSection = extractChangelogSection(existingChangelog, version);
 
-const changelogMissingVersion = !existingChangelog.includes(`## v${version} (`);
+const forceRegen =
+  process.argv.includes('--force') ||
+  /^(1|true|yes)$/i.test(String(process.env.FORCE_REGEN_NOTES || '').trim());
+const changelogMissingVersion = !existingVersionSection;
 const readmeMissingVersion = !latestChangesBlock.includes(`v${version}`);
+const existingNotesTruncated = Boolean(
+  (existingVersionSection && looksTruncatedNotes(existingVersionSection)) ||
+    (latestChangesBlock && latestChangesBlock.includes(`v${version}`) && looksTruncatedNotes(latestChangesBlock))
+);
 const versionBumped = Boolean(prevVersion && prevVersion !== version);
-const needsReleaseNotes = changelogMissingVersion || readmeMissingVersion;
+const needsReleaseNotes = forceRegen || changelogMissingVersion || readmeMissingVersion || existingNotesTruncated;
 
 console.log(
   `[SYNC] Current: v${version} | Prev ref: ${prevRef || '(none — check fetch-depth: 0)'} (v${prevVersion || '?'}) | ` +
-    `versionBumped=${versionBumped}, changelogMissing=${changelogMissingVersion}, readmeMissing=${readmeMissingVersion}`
+    `versionBumped=${versionBumped}, changelogMissing=${changelogMissingVersion}, readmeMissing=${readmeMissingVersion}, ` +
+    `truncated=${existingNotesTruncated}, force=${forceRegen}`
 );
 
-function buildCompactCodeDiff(rawDiff, maxChars = 16000) {
+/**
+ * Distribute diff budget fairly across ALL hunks in index.js (instead of slicing only the top),
+ * plus prepend a complete Hunk Map so every modified function/block is visible even on huge releases.
+ */
+function buildBalancedCodeDiff(rawDiff, maxChars = 28000) {
   const text = String(rawDiff || '').trim();
   if (!text) return '';
-  if (text.length <= maxChars) return text;
-  // Prioritize hunk headers and added/removed lines so changes deep in index.js are still captured
+
   const lines = text.split('\n');
-  const picked = [];
-  let len = 0;
+  const hunks = [];
+  let cur = null;
+
   for (const line of lines) {
-    if (line.startsWith('@@ ') || line.startsWith('+') || line.startsWith('-')) {
-      if (line.startsWith('+++') || line.startsWith('---')) continue;
-      if (len + line.length + 1 > maxChars) break;
-      picked.push(line);
-      len += line.length + 1;
+    if (line.startsWith('diff --git ') || line.startsWith('index ') || line.startsWith('+++ ') || line.startsWith('--- ')) {
+      continue;
+    }
+    if (line.startsWith('@@ ')) {
+      if (cur) hunks.push(cur);
+      cur = { header: line, body: [] };
+      continue;
+    }
+    if (cur) {
+      // Skip noise-only BOT_VERSION bump lines unless that's the only change
+      if (/^[+-]\s*const\s+BOT_VERSION\s*=/.test(line)) {
+        cur.hasVersionBump = true;
+      }
+      if (line.startsWith('+') || line.startsWith('-')) {
+        cur.body.push(line);
+      }
     }
   }
-  return picked.join('\n');
+  if (cur) hunks.push(cur);
+
+  // Drop pure BOT_VERSION-only hunk when other real code hunks exist
+  const substantiveHunks = hunks.filter((h) => !(h.hasVersionBump && h.body.length <= 2));
+  const activeHunks = substantiveHunks.length > 0 ? substantiveHunks : hunks;
+  if (activeHunks.length === 0) return '';
+
+  // Build compact overview of ALL hunks across the entire file
+  const hunkOverviewLines = activeHunks.map((h, idx) => {
+    const added = h.body.filter((l) => l.startsWith('+')).length;
+    const removed = h.body.filter((l) => l.startsWith('-')).length;
+    const fnDecl = h.body.find((l) => /^\+\s*(?:async\s+)?function\s+[A-Za-z0-9_]+|^\+\s*const\s+[A-Z0-9_]{4,}\s*=/.test(l));
+    const hint = fnDecl ? ` | ${fnDecl.slice(1).trim().slice(0, 80)}` : '';
+    return `${idx + 1}. ${h.header} (+${added}/-${removed})${hint}`;
+  });
+  const overviewBlock = `=== ALL MODIFIED HUNKS (${activeHunks.length} total across index.js) ===\n${hunkOverviewLines.join('\n')}\n\n`;
+
+  const remainingBudget = Math.max(4000, maxChars - overviewBlock.length);
+  const perHunkFloor = Math.max(450, Math.floor(remainingBudget / activeHunks.length));
+
+  // Two-pass allocation: short hunks take what they need; unused budget redistributes to larger hunks
+  const renderedHunks = activeHunks.map((h) => `${h.header}\n${h.body.join('\n')}`);
+  const totalNeeded = renderedHunks.reduce((acc, s) => acc + s.length + 2, 0);
+  if (totalNeeded <= remainingBudget) {
+    return overviewBlock + renderedHunks.join('\n\n');
+  }
+
+  let leftover = remainingBudget;
+  const smallDone = new Set();
+  for (let i = 0; i < renderedHunks.length; i++) {
+    if (renderedHunks[i].length + 2 <= perHunkFloor) {
+      leftover -= renderedHunks[i].length + 2;
+      smallDone.add(i);
+    }
+  }
+  const bigCount = Math.max(1, renderedHunks.length - smallDone.size);
+  const bigCap = Math.max(perHunkFloor, Math.floor(leftover / bigCount));
+
+  const packed = renderedHunks.map((chunk, i) => {
+    if (smallDone.has(i) || chunk.length <= bigCap) return chunk;
+    const headLen = Math.floor(bigCap * 0.7);
+    const tailLen = Math.max(120, bigCap - headLen - 45);
+    return (
+      chunk.slice(0, headLen).trimEnd() +
+      `\n... [${chunk.length - headLen - tailLen} chars trimmed in hunk ${i + 1}] ...\n` +
+      chunk.slice(-tailLen).trimStart()
+    );
+  });
+
+  return (overviewBlock + packed.join('\n\n')).slice(0, maxChars);
 }
 
 function buildZeroAiFallbackNotes(fromVer, toVer, diff, commitLines) {
@@ -164,14 +272,14 @@ function buildZeroAiFallbackNotes(fromVer, toVer, diff, commitLines) {
     (c) => c && !/^Last Sync:|^chore\(seo\)|^docs: auto-sync|^Merge /i.test(c)
   );
   if (meaningfulCommits.length > 0) {
-    for (const c of meaningfulCommits.slice(0, 5)) {
+    for (const c of meaningfulCommits.slice(0, 6)) {
       bullets.push(`- ${c}`);
     }
   } else {
     bullets.push(`- Updated \`index.js\` to **v${toVer}**${fromVer ? ` (from v${fromVer})` : ''}.`);
   }
   if (addedFns.length > 0) {
-    bullets.push(`- Added / refactored core helpers: ${addedFns.slice(0, 6).map((f) => `\`${f}()\``).join(', ')}.`);
+    bullets.push(`- Added / refactored core helpers: ${addedFns.slice(0, 8).map((f) => `\`${f}()\``).join(', ')}.`);
   }
   bullets.push(
     `- Now tracking **${slashCmds.length}** slash commands, **${ctxCmds.length}** message apps, and **${toggles.length}** live toggles.`
@@ -179,26 +287,55 @@ function buildZeroAiFallbackNotes(fromVer, toVer, diff, commitLines) {
   return bullets.join('\n');
 }
 
+function sanitizeAiNotesOutput(rawText) {
+  let out = String(rawText || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/^```(?:markdown|md)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .replace(/^#{1,3}\s+What's New[^\n]*\n+/i, '')
+    .trim();
+
+  // Remove filler "Bot Version Bump" bullet if there are other substantive bullets
+  const lines = out.split(/\r?\n/);
+  const filtered = lines.filter(
+    (line) => !/^[-*]\s+\*\*(?:Bot\s+)?Version\s+(?:Bump|Update):\*\*/i.test(line.trim())
+  );
+  if (filtered.some((l) => /^[-*]\s+/.test(l.trim()))) {
+    out = filtered.join('\n').trim();
+  }
+  return out;
+}
+
+function buildReleasePrompt(fromVer, toVer, compactDiff, commitLines) {
+  const commitContext =
+    commitLines && commitLines.length
+      ? `Commit messages since v${fromVer || 'prev'}:\n${commitLines.slice(0, 12).map((c) => `- ${c}`).join('\n')}\n\n`
+      : '';
+
+  return (
+    `Summarize ALL meaningful user-facing, security, and developer-facing changes in the DevHelper Discord bot between v${fromVer || 'prev'} and v${toVer} from this balanced git diff.\n` +
+    `Write 4-10 concise, complete Markdown bullet points (each starting with "- **Feature/Fix Name:** ...").\n` +
+    `Rules:\n` +
+    `- Cover EVERY distinct feature, security hardening, and bug fix across ALL modified hunks — do not stop after the first couple of hunks.\n` +
+    `- Do NOT write a bullet about bumping BOT_VERSION unless literally nothing else changed.\n` +
+    `- Only mention changes actually visible in the diff below. Never invent features.\n` +
+    `- Finish every bullet as a complete sentence with proper punctuation. Never cut off mid-sentence.\n` +
+    `- Do NOT include a top-level heading or version title (output ONLY the bullet list).\n\n` +
+    commitContext +
+    compactDiff
+  );
+}
+
 async function generateAiReleaseNotes(fromVer, toVer, diff, commitLines) {
-  const compactDiff = buildCompactCodeDiff(diff, 16000);
-  if (!compactDiff.trim()) {
+  const geminiDiff = buildBalancedCodeDiff(diff, 32000);
+  const groqDiff = buildBalancedCodeDiff(diff, 14000);
+  if (!geminiDiff.trim()) {
     console.warn('[AI NOTES] Empty index.js diff — skipping AI release note generation.');
     return '';
   }
 
-  const commitContext =
-    commitLines && commitLines.length
-      ? `Commit messages since v${fromVer || 'prev'}:\n${commitLines.slice(0, 10).map((c) => `- ${c}`).join('\n')}\n\n`
-      : '';
-
-  const prompt =
-    `Summarize the user-facing and developer-facing changes in the DevHelper Discord bot between v${fromVer || 'prev'} and v${toVer} from this git diff.\n` +
-    `Write 4-7 concise, accurate Markdown bullet points (each starting with "- **Feature/Fix Name:** ...").\n` +
-    `Rules:\n` +
-    `- Only mention changes actually visible in the diff below. Never invent features.\n` +
-    `- Do NOT include a top-level heading or version title (just the bullet list).\n\n` +
-    commitContext +
-    compactDiff;
+  const geminiPrompt = buildReleasePrompt(fromVer, toVer, geminiDiff, commitLines);
+  const groqPrompt = buildReleasePrompt(fromVer, toVer, groqDiff, commitLines);
 
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (geminiKey) {
@@ -216,15 +353,33 @@ async function generateAiReleaseNotes(fromVer, toVer, diff, commitLines) {
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-            signal: AbortSignal.timeout(25000),
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: geminiPrompt }] }],
+              generationConfig: {
+                temperature: 0.2,
+                maxOutputTokens: 4096,
+              },
+            }),
+            signal: AbortSignal.timeout(35000),
           }
         );
         if (res.ok) {
           const j = await res.json();
-          const out = j?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+          const cand = j?.candidates?.[0];
+          const finishReason = String(cand?.finishReason || '');
+          const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
+          const rawOut = parts
+            .filter((p) => p && !p.thought && typeof p.text === 'string')
+            .map((p) => p.text)
+            .join('\n')
+            .trim();
+          const out = sanitizeAiNotesOutput(rawOut);
+          if (finishReason === 'MAX_TOKENS' || looksTruncatedNotes(out)) {
+            console.warn(`[AI NOTES WARN] Gemini ${model} returned truncated output (finishReason=${finishReason}) — trying next model.`);
+            continue;
+          }
           if (out) {
-            console.log(`[AI NOTES OK] Generated release notes via Gemini (${model})`);
+            console.log(`[AI NOTES OK] Generated complete release notes via Gemini (${model}, ${out.length} chars)`);
             return out;
           }
         } else {
@@ -247,15 +402,22 @@ async function generateAiReleaseNotes(fromVer, toVer, diff, commitLines) {
           body: JSON.stringify({
             model,
             temperature: 0.2,
-            messages: [{ role: 'user', content: prompt }],
+            max_tokens: 2048,
+            messages: [{ role: 'user', content: groqPrompt }],
           }),
-          signal: AbortSignal.timeout(25000),
+          signal: AbortSignal.timeout(30000),
         });
         if (res.ok) {
           const j = await res.json();
-          const out = j?.choices?.[0]?.message?.content?.trim();
+          const choice = j?.choices?.[0];
+          const finishReason = String(choice?.finish_reason || '');
+          const out = sanitizeAiNotesOutput(choice?.message?.content || '');
+          if (finishReason === 'length' || looksTruncatedNotes(out)) {
+            console.warn(`[AI NOTES WARN] Groq ${model} returned truncated output (finish_reason=${finishReason}) — trying next model.`);
+            continue;
+          }
           if (out) {
-            console.log(`[AI NOTES OK] Generated release notes via Groq (${model})`);
+            console.log(`[AI NOTES OK] Generated complete release notes via Groq (${model}, ${out.length} chars)`);
             return out;
           }
         } else {
@@ -275,7 +437,7 @@ async function generateAiReleaseNotes(fromVer, toVer, diff, commitLines) {
 }
 
 if (needsReleaseNotes) {
-  const diffText = prevRef ? git(['diff', prevRef, 'HEAD', '--', 'index.js']) : '';
+  const diffText = prevRef ? git(['diff', '-U1', prevRef, 'HEAD', '--', 'index.js']) : '';
   const commitLines = (
     prevRef ? git(['log', `${prevRef}..HEAD`, '--pretty=%s']) : git(['log', '-5', '--pretty=%s'])
   )
@@ -288,21 +450,16 @@ if (needsReleaseNotes) {
     notes = buildZeroAiFallbackNotes(prevVersion, version, diffText, commitLines);
   }
 
-  // Clean up any accidental heading wrapper returned by an LLM
-  notes = notes.replace(/^#{1,3}\s+What's New[^\n]*\n+/i, '').trim();
+  notes = sanitizeAiNotesOutput(notes);
 
   const today = new Date().toISOString().slice(0, 10);
   const latestSection = `### What's New in \`v${version}\` (${today})\n\n${notes}`;
   readme = replaceBlock(readme, 'LATEST_CHANGES', latestSection);
 
-  // Prepend to CHANGELOG.md safely if this version isn't already recorded
-  if (changelogMissingVersion) {
+  // Upsert CHANGELOG.md cleanly (replaces truncated/forced entry in place instead of duplicating!)
+  if (changelogMissingVersion || existingNotesTruncated || forceRegen) {
     const entry = `## v${version} (${today})\n\n${notes}\n\n`;
-    const headerEnd = existingChangelog.indexOf('\n\n');
-    const updatedChangelog =
-      headerEnd !== -1
-        ? existingChangelog.slice(0, headerEnd + 2) + entry + existingChangelog.slice(headerEnd + 2)
-        : existingChangelog + '\n' + entry;
+    const updatedChangelog = upsertChangelogSection(existingChangelog, version, entry);
     fs.writeFileSync('CHANGELOG.md', updatedChangelog, 'utf8');
   }
 
