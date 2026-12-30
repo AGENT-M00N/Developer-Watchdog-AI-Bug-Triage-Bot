@@ -126,7 +126,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.30.0';
+const BOT_VERSION = '12.30.1';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -337,6 +337,7 @@ const runtime = {
   autoUpdateResponderEnabled: false, // auto-reply to update/ETA questions in chat using dev feed + GitHub releases
   updateResponderCooldownSec: 300, // per-channel cooldown for update/ETA auto-replies
   publicBoardEnabled: false, // opt-in read-only public Known-Issues & Roadmap web page at /board
+  publicBoardGuildId: '', // guild ID allowed to render on /board (prevents cross-server leaks)
   ticketTranscriptChannelByGuild: {}, // guildId -> channelId for ticket HTML transcripts
   ticketDmTranscriptEnabled: true, // DM closed ticket HTML transcript to opener
   supportHoursEnabled: false, // show away notice on new tickets outside support hours
@@ -1395,6 +1396,7 @@ function reloadRuntimeConfig() {
   runtime.autoUpdateResponderEnabled = dbGetConfig('auto_update_responder_enabled', 'false') === 'true';
   runtime.updateResponderCooldownSec = Math.max(30, Math.min(7200, Number(dbGetConfig('update_responder_cooldown_sec', '300')) || 300));
   runtime.publicBoardEnabled = dbGetConfig('public_board_enabled', 'false') === 'true';
+  runtime.publicBoardGuildId = String(dbGetConfig('public_board_guild_id', '') || '').trim();
   runtime.ticketTranscriptChannelByGuild = dbGetJsonConfig('ticket_transcript_channels', {});
   runtime.ticketDmTranscriptEnabled = dbGetConfig('ticket_dm_transcript_enabled', 'true') !== 'false';
   runtime.supportHoursEnabled = dbGetConfig('support_hours_enabled', 'false') === 'true';
@@ -6145,9 +6147,21 @@ const DEV_FEED_SANITIZER_PROMPT = [
   'You read a developer or announcement message from Discord and decide whether it contains a concrete, PUBLIC-SAFE product/update/fix/ETA status that regular users should know when they ask "when is the next update?" or "are devs working on X?".',
   '',
   'STRICT PRIVACY RULES:',
-  '- Set `is_public_safe_update` to `false` for casual chat, jokes, arguments, private moderation talk, personal info, internal links/secrets, vague chatter, or anything marked confidential/secret/internal/unannounced.',
-  '- When `is_public_safe_update` is `true`, rewrite ONLY the safe high-level progress/fix/ETA fact in `summary_text` (1 short neutral sentence, max 220 chars, NO Discord usernames, NO private links, NO verbatim quotes).',
+  '- Set `is_public_safe_update` to `false` for casual chat, jokes, arguments, private moderation/ban talk, personal life details (school, exams, health, sickness, family, job, burnout, mood, location, personal schedule), internal links/secrets, vague chatter, or anything marked confidential/secret/internal/unannounced.',
+  '- If a message mixes a personal-life reason with a product/update fact (e.g. "busy with exams so fix is next week"), you MUST strip the personal reason completely and keep ONLY the neutral product/update status (e.g. "The upcoming fix is currently targeted for next week.").',
+  '- When `is_public_safe_update` is `true`, rewrite ONLY the safe high-level progress/fix/ETA fact in `summary_text` (1 short neutral sentence, max 220 chars, NO Discord usernames, NO personal reasons, NO private links, NO verbatim quotes).',
   '- Return ONLY valid JSON: {"is_public_safe_update": true|false, "summary_text": "..."}',
+].join('\n');
+
+const PUBLIC_OUTPUT_PRIVACY_PROMPT = [
+  `You are a strict fail-closed Pre-Send Privacy & Quality Auditor for ${PROJECT_NAME}.`,
+  'Before the bot posts an automated reply to regular users in public chat or a support ticket, you inspect the drafted message and REMOVE any private, personal, internal, or unnecessary content.',
+  '',
+  'STRICT REDACTION RULES:',
+  '- STRIP AND NEVER ALLOW: developer/staff personal life details (exams, school, health, illness, family, work, burnout, mood, sleep, location, personal schedules/excuses), staff/dev Discord usernames or real names, internal staff/mod discussions, private channel names (like #staff-dev or #staff-chat), unannounced/confidential info, secrets/tokens/cookies/emails/phone numbers, or raw internal links.',
+  '- REMOVE unnecessary fluff, speculation, or fake ETAs. Keep ONLY concise, helpful, strictly public-safe product/update/troubleshooting info (1–3 short neutral sentences).',
+  '- If removing private/unnecessary details leaves nothing useful to tell the user, set `safe_to_send` to `false` and `clean_reply` to `""`.',
+  '- Return ONLY valid JSON: {"safe_to_send": true|false, "clean_reply": "...", "reason": "short 1-line audit note"}',
 ].join('\n');
 
 const CHAT_BUG_VERIFY_AI_PROMPT = [
@@ -6733,7 +6747,8 @@ function inferSkillScopeFromPrompt(sysPrompt) {
     sysPrompt === DUP_VERIFY_SYSTEM_PROMPT ||
     sysPrompt === BOT_SELF_QA_SYSTEM_PROMPT ||
     sysPrompt === SELF_EDIT_SYSTEM_PROMPT ||
-    sysPrompt === DEV_FEED_SANITIZER_PROMPT
+    sysPrompt === DEV_FEED_SANITIZER_PROMPT ||
+    sysPrompt === PUBLIC_OUTPUT_PRIVACY_PROMPT
   ) return 'general';
   if (sysPrompt === BUG_SYSTEM_PROMPT) return 'bug';
   if (sysPrompt === SUGGESTION_SYSTEM_PROMPT) return 'suggestion';
@@ -7060,6 +7075,8 @@ const KNOWN_JSON_KEYS = [
   'update_reply',
   'is_public_safe_update',
   'summary_text',
+  'safe_to_send',
+  'clean_reply',
 ];
 
 function unescapeLooseJsonString(s) {
@@ -9255,7 +9272,7 @@ async function evaluateGeneralChatMessageWithAi(message) {
   if (!db || !message || !message.guild || !message.channel) return false;
   if (!runtime.autoFaqEnabled && !runtime.chatBugOfferEnabled && !runtime.autoUpdateResponderEnabled) return false;
   if (message.channel.isThread()) return false; // Never interrupt forum threads (/assist handles those)
-  if (isTicketBugChannel(message.channel)) return false; // Never run #general FAQ/pre-filter inside bug-report ticket channels
+  if (isTicketBugChannel(message.channel) || dbGetTicketByChannel(message.channel.id)) return false; // Never run #general FAQ/update/bug offers inside ticket channels
   if (isChannelInExcludedForum(message.channel) || isChannelSnoozed(message.channel.id)) return false;
 
   // Respect explicit Chat Monitor Channels list if configured in /dashboard
@@ -9320,6 +9337,14 @@ async function evaluateGeneralChatMessageWithAi(message) {
   if (res.confidence !== 'high' || res.intent === 'none') return false;
 
   if (res.intent === 'update_status' && res.updateReply && updateReady) {
+    const guarded = await guardPublicAiOutput(res.updateReply, {
+      contextLabel: 'general-chat update_status',
+      guildId: message.guildId,
+    });
+    if (!guarded.safe || !guarded.text) {
+      log(`[UPDATE RESPONDER BLOCKED] Pre-send privacy filter blocked reply in #${message.channel.name}: ${guarded.reason || 'unsafe'}`);
+      return false;
+    }
     updateResponderChannelCd.set(chId, now);
     const dismissRow = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
@@ -9330,14 +9355,14 @@ async function evaluateGeneralChatMessageWithAi(message) {
     );
     const sent = await message
       .reply({
-        content: `📢 **Latest Update Status:**\n${truncate(res.updateReply, 1700)}\n-# 🤖 Auto Update Status • Powered by dev feed & GitHub releases`,
+        content: `📢 **Latest Update Status:**\n${truncate(guarded.text, 1700)}\n-# 🤖 Auto Update Status • Privacy-filtered from dev feed & GitHub releases`,
         components: [dismissRow],
         flags: MessageFlags.SuppressNotifications,
         allowedMentions: { repliedUser: false, parse: [] },
       })
       .catch(() => null);
     if (sent) {
-      log(`[UPDATE RESPONDER] Answered update/ETA question in #${message.channel.name} for ${message.author.username} via ${res.provider}`);
+      log(`[UPDATE RESPONDER] Answered update/ETA question in #${message.channel.name} for ${message.author.username} via ${res.provider} (guarded via ${guarded.provider || 'local'})`);
       return true;
     }
     return false;
@@ -14674,7 +14699,9 @@ async function handleDashboardHttpRequest(req, res, parsedUrl) {
     if (!row || String(row.guild_id) !== String(sess.guildId) || !row.transcript_html) {
       return sendDashboardHtml(res, 404, '<!DOCTYPE html><html><body style="background:#0d1117;color:#e6edf3;font-family:sans-serif;padding:40px"><h2>Transcript not found</h2></body></html>');
     }
-    return sendDashboardHtml(res, 200, row.transcript_html);
+    return sendDashboardHtml(res, 200, row.transcript_html, {
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; frame-ancestors 'none'; base-uri 'none'",
+    });
   }
 
   // 4. Authenticated JSON API (/api/dashboard/*)
@@ -14725,6 +14752,9 @@ async function handleDashboardHttpRequest(req, res, parsedUrl) {
           const def = DASHBOARD_BOOL_SETTINGS[key];
           if (!def || typeof val !== 'boolean') continue;
           dbSetConfig(def.dbKey, String(val));
+          if (key === 'public_board' && val) {
+            dbSetConfig('public_board_guild_id', String(guildId));
+          }
           changes.push(`${key}=${val ? 'ON' : 'OFF'}`);
         }
       }
@@ -15100,6 +15130,64 @@ async function handleDashboardHttpRequest(req, res, parsedUrl) {
 // Support Hours, Post-Release Fix Retest Loop & Public /board Roadmap
 // ===========================================================================
 
+function scrubSensitiveAndPrivateText(rawText, { stripNonGithubUrls = true } = {}) {
+  let out = redactSecrets(String(rawText || ''));
+  // Scrub Spotify sp_dc cookies, emails, phone numbers, and Discord pings/channel tags
+  out = out
+    .replace(/\bsp_dc\s*[:=]\s*\S+/gi, '[REDACTED_COOKIE]')
+    .replace(/\bAQ[A-Za-z0-9_-]{40,}\b/g, '[REDACTED_TOKEN]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
+    .replace(/(?:^|\s)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{3,4})[\s.-]\d{3,4}[\s.-]\d{3,4}\b/g, ' [REDACTED_PHONE]')
+    .replace(/<@!?\d{15,22}>/g, 'the team')
+    .replace(/<@&\d{15,22}>/g, 'the team')
+    .replace(/<#\d{15,22}>/g, 'a channel')
+    .replace(/\b#(staff-[\w-]+|duckhelper[\w-]*|admin[\w-]*|mod[\w-]*)\b/gi, 'internal chat');
+  if (stripNonGithubUrls) {
+    out = out.replace(/https?:\/\/[^\s)>]+/gi, (u) => (/^https:\/\/github\.com\//i.test(u) ? u : '[link removed]'));
+  }
+  return out.replace(/[ \t]{2,}/g, ' ').trim();
+}
+
+async function guardPublicAiOutput(draftText, { contextLabel = 'public-reply', guildId = null, allowMarkdown = false } = {}) {
+  const preScrubbed = scrubSensitiveAndPrivateText(draftText, { stripNonGithubUrls: !allowMarkdown });
+  if (!preScrubbed || preScrubbed.length < 10) {
+    return { safe: false, text: '', reason: 'empty after deterministic scrub' };
+  }
+  // Fail-closed: if no AI provider is available to audit outgoing text, block rather than risk leaking private info
+  if (!runtime.ai && runtime.codingEndpoints.length === 0) {
+    return { safe: false, text: '', reason: 'no AI available for pre-send privacy check (fail-closed)' };
+  }
+
+  const prompt =
+    `Context: ${contextLabel}\n` +
+    `Draft Reply to Audit Before Sending Publicly:\n"${truncate(preScrubbed, 1600)}"\n\n` +
+    'Inspect this draft strictly for any personal life details, staff names/handles, private channel references, internal drama, unannounced leaks, secrets, or unnecessary filler. Clean it or block it. Return ONLY JSON.';
+
+  try {
+    const res = await analyzeWithFallback(PUBLIC_OUTPUT_PRIVACY_PROMPT, prompt, prompt, [], null, true, 'fast');
+    const data = parseSummary(res.text);
+    const ok = data && (data.safe_to_send === true || String(data.safe_to_send).toLowerCase() === 'true');
+    const cleaned = scrubSensitiveAndPrivateText(String(data?.clean_reply || ''), { stripNonGithubUrls: !allowMarkdown });
+    if (!ok || cleaned.length < 10) {
+      return {
+        safe: false,
+        text: '',
+        reason: String(data?.reason || 'blocked by pre-send privacy auditor'),
+        provider: res.provider,
+      };
+    }
+    return {
+      safe: true,
+      text: cleaned,
+      reason: String(data?.reason || 'ok'),
+      provider: res.provider,
+    };
+  } catch (e) {
+    console.warn(new Date().toISOString(), `[PRE-SEND GUARD FAIL-CLOSED] (${contextLabel}): ${e.message}`);
+    return { safe: false, text: '', reason: `fail-closed on auditor error: ${e.message}` };
+  }
+}
+
 function dbGetDevUpdates(guildId, limit = 15) {
   if (!db || !guildId) return [];
   return db
@@ -15109,7 +15197,7 @@ function dbGetDevUpdates(guildId, limit = 15) {
 
 function dbAddDevUpdate(guildId, { channelId = '', channelName = '', sourceType = 'manual', msgId = '', authorName = 'staff', summaryText = '' }) {
   if (!db || !guildId) return null;
-  const clean = String(summaryText || '').replace(/\s+/g, ' ').trim().slice(0, 320);
+  const clean = scrubSensitiveAndPrivateText(String(summaryText || '').replace(/\s+/g, ' ').trim()).slice(0, 320);
   if (!clean) return null;
   if (msgId) {
     const dup = db.prepare('SELECT id FROM dev_updates WHERE guild_id = ? AND msg_id = ? LIMIT 1').get(String(guildId), String(msgId));
@@ -15558,7 +15646,10 @@ async function generateTicketTranscriptHtml(channel, ticket, panel) {
         })
         .join('');
       const attHtml = [...(m.attachments?.values() || [])]
-        .map((a) => `<div class="att">📎 <a href="${escapeHtmlBasic(a.url)}" target="_blank" rel="noreferrer">${escapeHtmlBasic(a.name || 'attachment')}</a></div>`)
+        .map((a) => {
+          const safeUrl = /^https?:\/\//i.test(String(a.url || '')) ? escapeHtmlBasic(a.url) : '#';
+          return `<div class="att">📎 <a href="${safeUrl}" target="_blank" rel="noreferrer">${escapeHtmlBasic(a.name || 'attachment')}</a></div>`;
+        })
         .join('');
       return `<div class="msg"><div class="meta"><span class="author${isBot ? ' bot' : ''}">${escapeHtmlBasic(author)}${isBot ? ' [BOT]' : ''}</span><span class="ts">${ts}</span></div><div class="body">${text || ''}${embHtml}${attHtml}</div></div>`;
     })
@@ -15632,10 +15723,19 @@ async function runTicketAiFirstResponder(channel, ticket, panel) {
       'fast'
     );
     if (res && res.text && res.text.trim().length > 10) {
+      const guarded = await guardPublicAiOutput(res.text.trim(), {
+        contextLabel: 'ticket-ai-first-responder',
+        guildId: ticket.guild_id,
+        allowMarkdown: true,
+      });
+      if (!guarded.safe || !guarded.text) {
+        log(`[TICKET AI BLOCKED] Pre-send privacy filter blocked first-responder in <#${channel.id}>: ${guarded.reason}`);
+        return false;
+      }
       const emb = new EmbedBuilder()
         .setColor(0x1abc9c)
         .setTitle('🤖 AI First-Responder')
-        .setDescription(truncate(res.text.trim(), 1900))
+        .setDescription(truncate(guarded.text, 1900))
         .setFooter({ text: 'Helpful instant guidance while staff review your ticket' })
         .setTimestamp();
       await channel.send({ embeds: [emb], flags: MessageFlags.SuppressNotifications }).catch(() => {});
@@ -15658,9 +15758,18 @@ async function openTicketWorkflow(interaction, panel, answers = []) {
 
   try {
     const maxOpen = Math.max(1, Math.min(5, Number(panel.max_open_per_user) || 1));
-    const existingOpen = db
-      .prepare("SELECT channel_id FROM tickets WHERE guild_id = ? AND opener_id = ? AND panel_id = ? AND status = 'open'")
+    const rawOpen = db
+      .prepare("SELECT id, channel_id FROM tickets WHERE guild_id = ? AND opener_id = ? AND panel_id = ? AND status = 'open'")
       .all(guild.id, user.id, panel.id);
+    const existingOpen = [];
+    for (const r of rawOpen) {
+      const liveCh = guild.channels.cache.get(r.channel_id) || (await client.channels.fetch(r.channel_id).catch(() => null));
+      if (!liveCh) {
+        db.prepare("UPDATE tickets SET status = 'closed', close_reason = 'Channel deleted', closed_at_ms = ? WHERE id = ?").run(Date.now(), r.id);
+      } else {
+        existingOpen.push(r);
+      }
+    }
     if (existingOpen.length >= maxOpen) {
       return interaction.reply({
         content: `ℹ️ You already have **${existingOpen.length}** open ticket(s) here: ${existingOpen.map((r) => `<#${r.channel_id}>`).join(', ')}`,
@@ -15701,6 +15810,24 @@ async function openTicketWorkflow(interaction, panel, answers = []) {
         });
       if (ticketChannel) {
         await ticketChannel.members.add(user.id).catch(() => {});
+        // Add cached members of Ticket Staff Roles so staff without Manage Threads can see the private thread!
+        const threadStaffRoleIds = new Set([
+          ...(panel.staff_role_ids || []),
+          ...getGuildCmdPermissions(guild.id).staff_roles,
+          ...getGuildCmdPermissions(guild.id).admin_roles,
+        ]);
+        let addedStaff = 0;
+        for (const rid of threadStaffRoleIds) {
+          const roleObj = guild.roles.cache.get(rid);
+          if (!roleObj || !roleObj.members) continue;
+          for (const m of roleObj.members.values()) {
+            if (m.user?.bot || m.id === user.id) continue;
+            await ticketChannel.members.add(m.id).catch(() => {});
+            addedStaff++;
+            if (addedStaff >= 15) break;
+          }
+          if (addedStaff >= 15) break;
+        }
       }
     } else {
       const permOverwrites = [
@@ -15854,6 +15981,8 @@ async function closeTicketWorkflow(channel, ticket, closedByUser, reason = '') {
 
   if (ticket.channel_mode === 'channel' && channel.permissionOverwrites) {
     await channel.permissionOverwrites.edit(ticket.opener_id, { SendMessages: false }).catch(() => {});
+  } else if (channel.isThread && channel.isThread()) {
+    await channel.setLocked(true, `Ticket #${numStr} closed by ${actorTag}`).catch(() => {});
   }
 
   const logChId = runtime.ticketTranscriptChannelByGuild[ticket.guild_id] || runtime.logChannelByGuild[ticket.guild_id];
@@ -15941,7 +16070,9 @@ async function handleTicketButton(interaction) {
     const [, ticketId, rawScore] = cid.split(':');
     const score = Math.max(1, Math.min(5, Number(rawScore) || 5));
     const ticket = dbGetTicketById(ticketId);
-    if (!ticket) return interaction.reply({ content: '⚠️ Ticket record not found.', flags: MessageFlags.Ephemeral });
+    if (!ticket || String(ticket.guild_id) !== String(interaction.guildId)) {
+      return interaction.reply({ content: '⚠️ Ticket record not found.', flags: MessageFlags.Ephemeral });
+    }
     if (interaction.user.id !== ticket.opener_id && !isStaffMember(interaction.memberPermissions, interaction.member, interaction.guildId)) {
       return interaction.reply({ content: '🔒 Only the ticket opener can rate this ticket.', flags: MessageFlags.Ephemeral });
     }
@@ -15953,7 +16084,9 @@ async function handleTicketButton(interaction) {
   if (cid.startsWith('tkt_act:')) {
     const [, op, ticketId] = cid.split(':');
     const ticket = dbGetTicketById(ticketId);
-    if (!ticket) return interaction.reply({ content: '⚠️ Ticket record not found.', flags: MessageFlags.Ephemeral });
+    if (!ticket || String(ticket.guild_id) !== String(interaction.guildId) || String(ticket.channel_id) !== String(interaction.channelId)) {
+      return interaction.reply({ content: '⚠️ Ticket record not found in this channel.', flags: MessageFlags.Ephemeral });
+    }
     const panel = dbGetTicketPanelById(ticket.guild_id, ticket.panel_id);
     const isTicketStaff = canManageTicket(interaction, ticket, panel);
     const isOpener = interaction.user.id === ticket.opener_id;
@@ -15989,8 +16122,9 @@ async function handleTicketButton(interaction) {
       db.prepare("UPDATE tickets SET status = 'open', closed_at_ms = 0, stale_warned = 0, last_activity_ms = ? WHERE id = ?").run(Date.now(), ticket.id);
       if (ticket.channel_mode === 'channel' && interaction.channel.permissionOverwrites) {
         await interaction.channel.permissionOverwrites.edit(ticket.opener_id, { SendMessages: true }).catch(() => {});
-      } else if (interaction.channel.isThread() && interaction.channel.archived) {
-        await interaction.channel.setArchived(false).catch(() => {});
+      } else if (interaction.channel.isThread && interaction.channel.isThread()) {
+        if (interaction.channel.archived) await interaction.channel.setArchived(false).catch(() => {});
+        if (interaction.channel.locked) await interaction.channel.setLocked(false, `Reopened by ${interaction.user.tag}`).catch(() => {});
       }
       const nextT = { ...ticket, status: 'open' };
       return interaction.reply({
@@ -16022,11 +16156,12 @@ async function handleTicketButton(interaction) {
             .map((m) => m.cleanContent.trim())
             .join('\n')
         : '';
-      const combined = [ansLines, userMsgs].filter(Boolean).join('\n\n').trim() || `Escalated from Ticket #${String(ticket.ticket_num).padStart(4, '0')}`;
+      const rawCombined = [ansLines, userMsgs].filter(Boolean).join('\n\n').trim() || `Escalated from Ticket #${String(ticket.ticket_num).padStart(4, '0')}`;
+      const safeCombined = scrubSensitiveAndPrivateText(rawCombined, { stripNonGithubUrls: false });
       const res = await createForumReportFromBundle(interaction.guild, {
         reporterId: ticket.opener_id,
         reporterName: ticket.opener_tag || 'User',
-        combinedText: truncate(combined, 1450),
+        combinedText: truncate(safeCombined, 1450),
         kind: 'bug',
         sourceChannelId: interaction.channel.id,
         movedBy: `${interaction.user.tag} (from Ticket #${String(ticket.ticket_num).padStart(4, '0')})`,
@@ -16231,25 +16366,41 @@ function computeSupportAnalytics(guildId) {
 function renderPublicBoardHtml() {
   const safeProj = escapeHtmlBasic(PROJECT_NAME);
   const safeBot = escapeHtmlBasic(BOT_NAME);
-  const openBugs = db
+  const boardGuildId =
+    runtime.publicBoardGuildId ||
+    (client.guilds.cache.size === 1 ? [...client.guilds.cache.keys()][0] : '');
+  const isBoardRowPublicSafe = (r) => {
+    if (!r) return false;
+    if (boardGuildId && String(r.guild_id || '') !== String(boardGuildId)) return false;
+    if (String(r.forum_name || '').toLowerCase().startsWith('ticket:')) return false;
+    if (r.forum_id && isExcludedForumId(r.forum_id)) return false;
+    return true;
+  };
+  const openBugs = db && boardGuildId
     ? db
-        .prepare("SELECT thread_id, title, applied_tags_json, last_activity_ms FROM threads WHERE is_excluded = 0 AND pinned = 0 AND forum_kind = 'bug' ORDER BY last_activity_ms DESC LIMIT 40")
-        .all()
-        .map((r) => ({ title: r.title, tags: safeJsonParse(r.applied_tags_json, []), votes: getBugVoteCount(r.thread_id), at: r.last_activity_ms }))
+        .prepare("SELECT thread_id, guild_id, forum_id, forum_name, title, applied_tags_json, last_activity_ms FROM threads WHERE guild_id = ? AND is_excluded = 0 AND pinned = 0 AND forum_kind = 'bug' AND forum_name NOT LIKE 'ticket:%' ORDER BY last_activity_ms DESC LIMIT 50")
+        .all(String(boardGuildId))
+        .filter(isBoardRowPublicSafe)
+        .map((r) => ({ title: scrubSensitiveAndPrivateText(r.title, { stripNonGithubUrls: true }), tags: safeJsonParse(r.applied_tags_json, []), votes: getBugVoteCount(r.thread_id), at: r.last_activity_ms }))
         .sort((a, b) => b.votes - a.votes || b.at - a.at)
+        .slice(0, 40)
     : [];
-  const openSugs = db
+  const openSugs = db && boardGuildId
     ? db
-        .prepare("SELECT thread_id, title, applied_tags_json, last_activity_ms FROM threads WHERE is_excluded = 0 AND pinned = 0 AND forum_kind = 'suggestion' ORDER BY last_activity_ms DESC LIMIT 30")
-        .all()
-        .map((r) => ({ title: r.title, tags: safeJsonParse(r.applied_tags_json, []), votes: getBugVoteCount(r.thread_id), at: r.last_activity_ms }))
+        .prepare("SELECT thread_id, guild_id, forum_id, forum_name, title, applied_tags_json, last_activity_ms FROM threads WHERE guild_id = ? AND is_excluded = 0 AND pinned = 0 AND forum_kind = 'suggestion' AND forum_name NOT LIKE 'ticket:%' ORDER BY last_activity_ms DESC LIMIT 40")
+        .all(String(boardGuildId))
+        .filter(isBoardRowPublicSafe)
+        .map((r) => ({ title: scrubSensitiveAndPrivateText(r.title, { stripNonGithubUrls: true }), tags: safeJsonParse(r.applied_tags_json, []), votes: getBugVoteCount(r.thread_id), at: r.last_activity_ms }))
         .sort((a, b) => b.votes - a.votes || b.at - a.at)
+        .slice(0, 30)
     : [];
-  const recentFixed = db
+  const recentFixed = db && boardGuildId
     ? db
-        .prepare('SELECT title, applied_tags_json, fixed_at_ms, last_activity_ms FROM threads WHERE is_excluded = 1 AND pinned = 0 ORDER BY MAX(fixed_at_ms, last_activity_ms) DESC LIMIT 20')
-        .all()
-        .filter((r) => safeJsonParse(r.applied_tags_json, []).some((t) => /^(fixed|resolved|solved|implemented)$/i.test(String(t))))
+        .prepare("SELECT guild_id, forum_id, forum_name, title, applied_tags_json, fixed_at_ms, last_activity_ms FROM threads WHERE guild_id = ? AND is_excluded = 1 AND pinned = 0 AND forum_name NOT LIKE 'ticket:%' ORDER BY MAX(fixed_at_ms, last_activity_ms) DESC LIMIT 30")
+        .all(String(boardGuildId))
+        .filter((r) => isBoardRowPublicSafe(r) && safeJsonParse(r.applied_tags_json, []).some((t) => /^(fixed|resolved|solved|implemented)$/i.test(String(t))))
+        .slice(0, 20)
+        .map((r) => ({ ...r, title: scrubSensitiveAndPrivateText(r.title, { stripNonGithubUrls: true }) }))
     : [];
   const releases = dbGetLatestReleasePerRepo();
 
@@ -18156,8 +18307,13 @@ client.on(Events.ChannelCreate, async (channel) => {
 
 client.on(Events.ChannelDelete, (channel) => {
   try {
-    if (channel && channel.id && dbGetThread(channel.id)) {
-      dbDeleteThread(channel.id);
+    if (channel && channel.id) {
+      if (dbGetThread(channel.id)) dbDeleteThread(channel.id);
+      if (db) {
+        try {
+          db.prepare("UPDATE tickets SET status = 'closed', close_reason = 'Channel deleted', closed_at_ms = ? WHERE channel_id = ? AND status = 'open'").run(Date.now(), String(channel.id));
+        } catch (_) {}
+      }
     }
   } catch (_) {}
 });
@@ -18313,6 +18469,7 @@ client.on(Events.ThreadDelete, async (thread) => {
       try {
         db.prepare('DELETE FROM snoozed_channels WHERE channel_id = ?').run(tid);
         db.prepare("UPDATE pending_confirmations SET status = 'rejected', resolved_by = 'thread-deleted' WHERE thread_id = ? AND status = 'pending'").run(tid);
+        db.prepare("UPDATE tickets SET status = 'closed', close_reason = 'Thread deleted', closed_at_ms = ? WHERE channel_id = ? AND status = 'open'").run(Date.now(), tid);
       } catch (_) {}
     }
     dbDeleteThread(tid);
@@ -22564,14 +22721,20 @@ async function handleSyncRepos(interaction) {
 }
 
 async function handleCancelCommand(interaction) {
-  if (!isStaffMember(interaction.memberPermissions, interaction.member, interaction.guildId)) {
+  if (!canUseTriageCommand(interaction)) {
     return interaction.reply({
-      content: '🔒 `/cancel` is for staff only (requires Manage Messages or Administrator).',
+      content: '🔒 `/cancel` requires Staff or AI Triage role permission.',
       flags: MessageFlags.Ephemeral,
     });
   }
 
   const cancelAll = Boolean(interaction.options.getBoolean('all'));
+  if (cancelAll && !isStaffMember(interaction.memberPermissions, interaction.member, interaction.guildId)) {
+    return interaction.reply({
+      content: '🔒 Cancelling **all** server jobs requires Staff permission (you can still cancel jobs in this channel).',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
   const canceller = interaction.user.tag;
 
   if (cancelAll) {
