@@ -1,5 +1,10 @@
 # Changelog
 
+## v12.30.1 (2026-12-30)
+
+- **Bot Version Bump:** Updated the internal `BOT_VERSION` constant from `12.30.0` to `12.30.1`.
+- **Pre-Send Privacy Auditor:** Added a robust `guardPublicAiOutput` routine and privacy prompt to sanitize
+
 ## v12.30.0 (2026-12-30)
 
 - **Version Update:** Bumped the bot version string from `v12.29.1` to `v12.30.0`.
