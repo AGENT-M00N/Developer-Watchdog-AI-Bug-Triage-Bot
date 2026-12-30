@@ -3,7 +3,7 @@
 </p>
 
 <!-- AUTO:VERSION:START -->
-# DevHelper (`v12.30.0`)
+# DevHelper (`v12.30.1`)
 <!-- AUTO:VERSION:END -->
 
 ![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
@@ -20,13 +20,10 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ---
 
 <!-- AUTO:LATEST_CHANGES:START -->
-### What's New in `v12.30.0` (2026-12-30)
+### What's New in `v12.30.1` (2026-12-30)
 
-- **Version Update:** Bumped the bot version string from `v12.29.1` to `v12.30.0`.
-- **Database Schema & Tables:** Added support for new SQLite tables (`dev_updates`, `staff_macros`, `ticket_panels`, `tickets`, and `release_retests`) alongside new quota limit tracking columns.
-- **Support & Ticket System Configuration:** Added new runtime configuration options for ticket HTML transcripts, automated update responders, support hours management with custom away notices, and public board functionality.
-- **Enhanced Channel Permissions & Overrides:** Introduced explicit channel inclusions (`includedChannelsByGuild`), private developer channels, and public update channels with protection checks against category purging.
-- **Rate Limit & Quota Adjustments:** Updated rate limit handling for Groq Free limits and dynamic request capacity checks from live provider headers.
+- **Bot Version Bump:** Updated the internal `BOT_VERSION` constant from `12.30.0` to `12.30.1`.
+- **Pre-Send Privacy Auditor:** Added a robust `guardPublicAiOutput` routine and privacy prompt to sanitize
 <!-- AUTO:LATEST_CHANGES:END -->
 
 ---
