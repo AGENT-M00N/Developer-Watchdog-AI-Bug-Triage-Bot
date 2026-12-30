@@ -3,7 +3,7 @@
 </p>
 
 <!-- AUTO:VERSION:START -->
-# DevHelper (`v12.29.1`)
+# DevHelper (`v12.30.0`)
 <!-- AUTO:VERSION:END -->
 
 ![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
@@ -20,10 +20,13 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ---
 
 <!-- AUTO:LATEST_CHANGES:START -->
-### What's New in `v12.29.1` (2026-12-28)
+### What's New in `v12.30.0` (2026-12-30)
 
-- **Bot Version Bump:** Updated the internal `BOT_VERSION` constant in `index.js` from `12.29.0` to `12.29.1`.
-- **Bug System Prompt Refinement:** Fixed an unescaped single quote in the third triage step of the system prompt (`won\'t fix` instead of `won't fix`).
+- **Version Update:** Bumped the bot version string from `v12.29.1` to `v12.30.0`.
+- **Database Schema & Tables:** Added support for new SQLite tables (`dev_updates`, `staff_macros`, `ticket_panels`, `tickets`, and `release_retests`) alongside new quota limit tracking columns.
+- **Support & Ticket System Configuration:** Added new runtime configuration options for ticket HTML transcripts, automated update responders, support hours management with custom away notices, and public board functionality.
+- **Enhanced Channel Permissions & Overrides:** Introduced explicit channel inclusions (`includedChannelsByGuild`), private developer channels, and public update channels with protection checks against category purging.
+- **Rate Limit & Quota Adjustments:** Updated rate limit handling for Groq Free limits and dynamic request capacity checks from live provider headers.
 <!-- AUTO:LATEST_CHANGES:END -->
 
 ---
@@ -69,7 +72,7 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ## Commands Reference
 
 <!-- AUTO:COMMANDS:START -->
-**33 Slash Commands** & **5 Right-Click Message Apps** *(auto-synced from `index.js`)*:
+**35 Slash Commands** & **5 Right-Click Message Apps** *(auto-synced from `index.js`)*:
 
 | Command | Description |
 | :--- | :--- |
@@ -106,6 +109,8 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 | `/quickfix` | Manage & pin simple user-fixable workarounds in bug threads (auto-pin + worked/failed buttons) |
 | `/selfedit` | Owner-only: edit bot index.js on GitHub with syntax check, diff preview & Wispbyte auto-deploy |
 | `/changelog` | Draft & publish a grouped Release Changelog from commits since the latest release (Staff) |
+| `/ticket` | Built-in support ticket system (post panels, claim, close, add/remove, transcript & stats) |
+| `/macro` | Zero-AI Staff Quick Macros — reusable 1-command canned replies (Staff) |
 
 **Right-Click Message Apps:** `Apps → Run Bug Summary` • `Apps → Pin as Quick Fix` • `Apps → Mark Thread Fixed` • `Apps → Move to Bug Reports` • `Apps → Push to GitHub Issue`
 <!-- AUTO:COMMANDS:END -->
@@ -115,9 +120,9 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ## Live Feature Toggles
 
 <!-- AUTO:TOGGLES:START -->
-**29 Live Feature Toggles** *(manageable in `/dashboard open`, `/config`, or `@Bot`)*:
+**33 Live Feature Toggles** *(manageable in `/dashboard open`, `/config`, or `@Bot`)*:
 
-`auto_tag` • `auto_summary` • `auto_refresh_summary` • `assist_include_suggestions` • `community_tags` • `github_dup` • `auto_merge` • `crash_fingerprint` • `auto_draft_github_issue` • `discord_to_github_comments` • `discord_to_github_status` • `permalink_preview` • `secret_scanner` • `nl_commands` • `auto_faq` • `chat_bug_offer` • `quick_fix` • `quick_fix_pin` • `sticky_poll` • `stale_nudge` • `patrol` • `commit_review` • `skills` • `deepwiki` • `auto_backup` • `auto_digest` • `general_ai_prefilter` • `ai_custom_quickfix` • `ticket_bug_tracking`
+`auto_tag` • `auto_summary` • `auto_refresh_summary` • `assist_include_suggestions` • `community_tags` • `github_dup` • `auto_merge` • `crash_fingerprint` • `auto_draft_github_issue` • `discord_to_github_comments` • `discord_to_github_status` • `permalink_preview` • `secret_scanner` • `nl_commands` • `auto_faq` • `chat_bug_offer` • `quick_fix` • `quick_fix_pin` • `sticky_poll` • `stale_nudge` • `patrol` • `commit_review` • `skills` • `deepwiki` • `auto_backup` • `auto_digest` • `general_ai_prefilter` • `ai_custom_quickfix` • `ticket_bug_tracking` • `auto_update_responder` • `public_board` • `ticket_dm_transcript` • `support_hours`
 <!-- AUTO:TOGGLES:END -->
 
 ---
