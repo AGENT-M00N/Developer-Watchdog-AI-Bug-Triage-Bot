@@ -41,6 +41,7 @@
  */
 
 const http = require('http');
+const dns = require('dns');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
@@ -84,7 +85,7 @@ try {
 // ---------------------------------------------------------------------------
 // Static Constants & Paths
 // ---------------------------------------------------------------------------
-// Auto-load local .env file (needed for hosts like Wispbyte whose Environment tab writes /.env)
+// Auto-load local .env file (helpful for PaaS / container hosts that write environment variables to /.env)
 (function loadLocalEnv() {
   const candidates = [...new Set([path.join(__dirname, '.env'), path.join(process.cwd(), '.env')])];
   for (const envPath of candidates) {
@@ -126,7 +127,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.31.2';
+const BOT_VERSION = '12.32.0';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -345,6 +346,19 @@ const runtime = {
   supportStartHour: 9, // 0..23 local hour
   supportEndHour: 22, // 0..23 local hour
   supportAwayMsg: 'Staff are currently offline — we will reply as soon as we are back online!',
+  shadowModeEnabled: false, // dry-run mode: logs #general replies, auto-tags & dup merges to Staff Log without posting publicly
+  ticketKbLearningEnabled: true, // auto-draft FAQ/Quick-Fix approval cards when support tickets close
+  slaAlertsEnabled: false, // alert Dev Alert channel when open tickets or high-priority bugs breach SLA timers
+  slaTicketHours: 4, // hours before an unanswered open ticket breaches SLA (pauses outside support hours)
+  slaHighBugHours: 24, // hours before an unclaimed HIGH PRIORITY bug breaches SLA
+  prTriageEnabled: false, // PR size/CODEOWNERS routing + skills.md review via webhook or ETag poll
+  discussionsSyncEnabled: false, // bidirectional GitHub Discussions <-> Discord Forum sync
+  discussionsForumByGuild: {}, // guildId -> forum channel ID for GitHub Discussions mirror
+  docsDriftAlertsEnabled: false, // alert staff when commits make saved FAQs, Quick Fixes, or skills.md stale
+  inboundWebhookRelayEnabled: true, // relay verified generic inbound webhook events to Staff Log channel
+  githubWebhookSecret: '',
+  inboundWebhookSecret: '',
+  mcpApiKey: '',
   forumRules: {}, // forumId -> { app, kind, importance, notes, updatedBy, updatedAtMs }
   deepwikiEnabled: DEEPWIKI_ENABLED,
   assistMaxTurns: ASSIST_MAX_TURNS,
@@ -401,7 +415,7 @@ const runtime = {
   permalinkPreviewEnabled: true, // auto-preview GitHub #L14-L32 code links with syntax highlighting
   botOwnerIds: [], // Discord user IDs allowed to run /selfedit (from BOT_OWNER_ID env or /selfedit setup)
   botOwnerFromEnv: false, // true when BOT_OWNER_ID env var locks owner immutably
-  botGithubRepo: '', // owner/repo for this bot's own GitHub source (Wispbyte push-deploy)
+  botGithubRepo: '', // owner/repo for this bot's own GitHub source (Git push-deploy)
   botGithubBranch: 'main',
   botGithubFile: 'index.js',
   botGithubToken: '', // fine-grained GitHub PAT (Contents: Read & Write) scoped to bot repo only
@@ -558,6 +572,7 @@ const pendingSelfEdits = new Map(); // editId -> staged GitHub self-edit awaitin
 const pendingAiQuickFixes = new Map(); // approvalId -> { guildId, threadId, title, steps, createdAtMs }
 const pendingChatLearnedFixes = new Map(); // learnId -> { guildId, channelId, msgId, authorName, bugTitle, steps, topics, sourceUrl, createdAtMs }
 const chatFixLearnChannelCd = new Map(); // channelId -> lastMs
+const pendingTicketKbDrafts = new Map(); // draftId -> { guildId, ticketNum, title, answer, steps, topics, createdAtMs }
 const chatChannelStats = new Map(); // channelId -> { guildId, channelName, prefilterPassed, prefilterSkipped, faqHits, bugOffers, lastAtMs }
 const opQaUserCooldowns = new Map(); // threadId:userId -> lastMs
 const opQaCapNoticeCd = new Map(); // threadId:userId -> lastMs
@@ -605,6 +620,9 @@ function redactSecrets(input) {
     DEEPWIKI_API_KEY,
     runtime.githubToken,
     runtime.botGithubToken,
+    runtime.githubWebhookSecret,
+    runtime.inboundWebhookSecret,
+    runtime.mcpApiKey,
     envClean(process.env.GEMINI_API_KEY),
     envClean(process.env.NVIDIA_API_KEY),
     envClean(process.env.OPENROUTER_API_KEY),
@@ -1173,6 +1191,89 @@ function initDatabase() {
       created_at_ms INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (thread_id, user_id, release_tag)
     );
+
+    CREATE TABLE IF NOT EXISTS coverage_gaps (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      guild_id TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      sample_question TEXT NOT NULL,
+      channel_id TEXT NOT NULL DEFAULT '',
+      channel_name TEXT NOT NULL DEFAULT '',
+      ask_count INTEGER NOT NULL DEFAULT 1,
+      last_reason TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'open',
+      first_seen_ms INTEGER NOT NULL DEFAULT 0,
+      last_seen_ms INTEGER NOT NULL DEFAULT 0,
+      UNIQUE(guild_id, fingerprint)
+    );
+    CREATE INDEX IF NOT EXISTS idx_coverage_gaps_guild ON coverage_gaps(guild_id, status, ask_count DESC);
+
+    CREATE TABLE IF NOT EXISTS answer_feedback (
+      reply_msg_id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL DEFAULT '',
+      orig_msg_id TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'faq',
+      ref_id TEXT NOT NULL DEFAULT '',
+      upvotes INTEGER NOT NULL DEFAULT 0,
+      downvotes INTEGER NOT NULL DEFAULT 0,
+      voters_json TEXT NOT NULL DEFAULT '{}',
+      escalated INTEGER NOT NULL DEFAULT 0,
+      created_at_ms INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_answer_feedback_guild ON answer_feedback(guild_id, created_at_ms DESC);
+
+    CREATE TABLE IF NOT EXISTS external_docs (
+      id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      url TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      content_text TEXT NOT NULL DEFAULT '',
+      content_hash TEXT NOT NULL DEFAULT '',
+      chars_count INTEGER NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_synced_ms INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      created_at_ms INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_external_docs_guild ON external_docs(guild_id, enabled);
+
+    CREATE TABLE IF NOT EXISTS pull_requests (
+      pr_key TEXT PRIMARY KEY,
+      repo TEXT NOT NULL,
+      number INTEGER NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT 'open',
+      author_login TEXT NOT NULL DEFAULT '',
+      head_sha TEXT NOT NULL DEFAULT '',
+      size_label TEXT NOT NULL DEFAULT 'M',
+      files_json TEXT NOT NULL DEFAULT '[]',
+      owners_json TEXT NOT NULL DEFAULT '[]',
+      html_url TEXT NOT NULL DEFAULT '',
+      triaged_at_ms INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS discussion_links (
+      discussion_node_id TEXT PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      repo TEXT NOT NULL,
+      number INTEGER NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      thread_id TEXT NOT NULL UNIQUE,
+      html_url TEXT NOT NULL DEFAULT '',
+      last_comment_id TEXT NOT NULL DEFAULT '',
+      updated_at_ms INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS webhook_events (
+      event_id TEXT PRIMARY KEY,
+      source TEXT NOT NULL,
+      event_type TEXT NOT NULL DEFAULT '',
+      guild_id TEXT NOT NULL DEFAULT '',
+      summary TEXT NOT NULL DEFAULT '',
+      received_at_ms INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_webhook_events_time ON webhook_events(received_at_ms DESC);
   `);
 
   // Safe schema migrations for existing bot-memory.db files
@@ -1222,6 +1323,8 @@ function initDatabase() {
   ensureColumn('github_issues', 'last_synced_comment_id', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('github_issues', 'last_synced_comment_at', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('quota_daily', 'last_limit_req', 'INTEGER');
+  ensureColumn('tickets', 'sla_breached_ms', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('threads', 'sla_breached_ms', 'INTEGER NOT NULL DEFAULT 0');
   db.exec('CREATE INDEX IF NOT EXISTS idx_threads_crash_fp ON threads(guild_id, crash_fingerprint);');
 
   // Optional FTS5 full-text indexes (safe fallback if build lacks FTS5)
@@ -1476,6 +1579,28 @@ function reloadRuntimeConfig() {
   runtime.supportAwayMsg =
     String(dbGetConfig('support_away_msg', '') || '').trim() ||
     'Staff are currently offline — we will reply as soon as we are back online!';
+  runtime.shadowModeEnabled = dbGetConfig('shadow_mode_enabled', 'false') === 'true';
+  runtime.ticketKbLearningEnabled = dbGetConfig('ticket_kb_learning_enabled', 'true') !== 'false';
+  runtime.slaAlertsEnabled = dbGetConfig('sla_alerts_enabled', 'false') === 'true';
+  const rawSlaTkt = Number(dbGetConfig('sla_ticket_hours', '4'));
+  runtime.slaTicketHours = Number.isFinite(rawSlaTkt) ? Math.max(1, Math.min(168, Math.round(rawSlaTkt))) : 4;
+  const rawSlaBug = Number(dbGetConfig('sla_high_bug_hours', '24'));
+  runtime.slaHighBugHours = Number.isFinite(rawSlaBug) ? Math.max(1, Math.min(336, Math.round(rawSlaBug))) : 24;
+  runtime.prTriageEnabled = dbGetConfig('pr_triage_enabled', 'false') === 'true';
+  runtime.discussionsSyncEnabled = dbGetConfig('discussions_sync_enabled', 'false') === 'true';
+  runtime.discussionsForumByGuild = dbGetJsonConfig('discussions_forums', {});
+  runtime.docsDriftAlertsEnabled = dbGetConfig('docs_drift_alerts_enabled', 'false') === 'true';
+  runtime.inboundWebhookRelayEnabled = dbGetConfig('inbound_webhook_relay_enabled', 'true') !== 'false';
+
+  const ghHookSec = resolveKey('github_webhook', 'GITHUB_WEBHOOK_SECRET');
+  const inHookSec = resolveKey('inbound_webhook', 'INBOUND_WEBHOOK_SECRET');
+  const mcpKey = resolveKey('mcp_api_key', 'MCP_API_KEY');
+  runtime.githubWebhookSecret = ghHookSec.value;
+  runtime.inboundWebhookSecret = inHookSec.value;
+  runtime.mcpApiKey = mcpKey.value;
+  runtime.keysResolved.github_webhook = { present: Boolean(ghHookSec.value), source: ghHookSec.source, masked: maskKey(ghHookSec.value) };
+  runtime.keysResolved.inbound_webhook = { present: Boolean(inHookSec.value), source: inHookSec.source, masked: maskKey(inHookSec.value) };
+  runtime.keysResolved.mcp_api_key = { present: Boolean(mcpKey.value), source: mcpKey.source, masked: maskKey(mcpKey.value) };
 
   // Security hardening: BOT_OWNER_ID must come from host environment (.env), never claimed via Discord
   const envOwnerIds = envClean(process.env.BOT_OWNER_ID)
@@ -3821,12 +3946,17 @@ async function pollAllCommits(isInitialSeed = false) {
             await matchCommitAgainstOpenThreads(guild, commit, displayActor).catch((e) =>
               console.warn(new Date().toISOString(), `[COMMIT MATCH WARN] ${e.message}`)
             );
-            // 2. Proactive Developer Code Review (run ONCE per commit SHA on a guild that actually has an alert channel!)
+            // 2. Proactive Developer Code Review & Auto-Docs Drift Alerts (run ONCE per commit SHA!)
             if (guildHasAlertTarget && !reviewedShasThisPoll.has(commit.sha)) {
               reviewedShasThisPoll.add(commit.sha);
               await reviewCommitForBugs(guild, commit, displayActor).catch((e) =>
                 console.warn(new Date().toISOString(), `[COMMIT REVIEW WARN] ${e.message}`)
               );
+              if (runtime.docsDriftAlertsEnabled) {
+                await checkCommitForDocsDrift(guild, commit, displayActor).catch((e) =>
+                  console.warn(new Date().toISOString(), `[DOCS DRIFT WARN] ${e.message}`)
+                );
+              }
             }
           }
         }
@@ -6047,7 +6177,7 @@ const BG_TRIAGE_SYSTEM_PROMPT = [
   'Rules:',
   '- `post_type`: classify what the thread ACTUALLY is, regardless of which forum it was posted in — choose ONE exact value:',
   '  - `"bug"` — genuine software defect, crash, playback failure, or broken feature in the app.',
-  '  - `"suggestion"` — feature request, UI/cosmetic/visual polish request (e.g. changing splash screen/logo style, bumping versionCode to disable Play Store updates), or enhancement.',
+  '  - `"suggestion"` — feature request, UI/cosmetic/visual polish request (e.g. adding a new theme, layout tweak, or workflow shortcut), or enhancement.',
   '  - `"question"` — general support question, how-to request, or setup help.',
   '  - `"not_a_bug"` — expected Android OS / launcher / third-party behavior, user error, or a developer/owner already clarified in the thread that it is not a bug / not in app code.',
   '- `summary_card`: 1–2 concise sentences summarizing the thread (under 280 chars).',
@@ -6081,7 +6211,7 @@ const DUP_VERIFY_SYSTEM_PROMPT = [
   '',
   'Rules:',
   '- Set `is_duplicate` to `true` and `confidence` to `"high"` when both reports clearly describe the same root issue (including when one is a fuller list containing the exact same core bug(s), or a rephrased version of the same symptom).',
-  '- Set `is_duplicate` to `false` if they are DIFFERENT bugs that merely share broad topics (e.g., "lyrics don\'t sync" vs "queue order resets", or "stops at 0:09 after YouTube switch" vs "pauses when screen turns off due to battery saver").',
+  '- Set `is_duplicate` to `false` if they are DIFFERENT bugs that merely share broad topics (e.g., "export fails on large files" vs "UI layout overlaps on resize", or "login times out on cold start" vs "session drops after waking from sleep").',
   '- Be concise and objective. Return ONLY valid JSON with keys: is_duplicate, confidence, same_root_cause, reason',
 ].join('\n');
 
@@ -6226,11 +6356,12 @@ const GENERAL_CHAT_AI_PROMPT = [
   '  - Otherwise set `already_covered` to `false`, `learned_bug_title` to a crisp 3–8 word bug name (e.g. "Audio Pausing in Background"), `learned_fix_steps` to 1–4 short, neutral numbered steps (NO Discord usernames, NO links, NO personal info, NO jokes), and `learned_fix_topics` to 3–5 short comma-separated keywords.',
   '  - NEVER trigger "community_fix" for vague replies like "fixed it!", "it works now", "reinstall maybe?", jokes, trolling, or harmful steps (like telling users to delete accounts or install sketchy APKs).',
   `- "bug_report" (ONLY when bug_report is allowed): The user is actively reporting a NEW, concrete software bug, crash, freeze, or broken feature they are experiencing in ${PROJECT_NAME} that is NOT solved by a saved Quick Fix and needs a #bug-reports thread.`,
+  '- "external_doc" (ONLY when external_doc is allowed): The user asks a genuine question directly answered by the provided EXTERNAL DOCUMENTATION EXCERPTS (and not already covered by an Active FAQ or Saved Quick Fix). Set `matched_doc_id` to the exact doc ID and write a concise, accurate 1–3 sentence answer in `doc_reply` grounded STRICTLY in those excerpts.',
   '- "update_status" (ONLY when update_status is allowed): The user is explicitly asking when the next update/release/fix is coming, asking for an ETA, or asking what devs are currently working on. Write a concise 1–3 sentence public-safe answer in `update_reply` grounded STRICTLY in DEV UPDATES & RELEASE CONTEXT. NEVER invent ETAs or dates.',
   '- "none": Normal conversation, opinions, jokes, greetings, venting casually without asking a question, or unrelated chat. Be conservative: when in doubt, ALWAYS return "none"!',
   '',
   'Set `confidence` to "high" ONLY when unmistakably clear; otherwise "medium" or "low".',
-  'Respond with ONLY valid JSON with keys: chat_intent, matched_faq_id, matched_quick_fix_id, quick_fix_reply, update_reply, learned_bug_title, learned_fix_steps, learned_fix_topics, already_covered, confidence, reason',
+  'Respond with ONLY valid JSON with keys: chat_intent, matched_faq_id, matched_quick_fix_id, matched_doc_id, quick_fix_reply, doc_reply, update_reply, learned_bug_title, learned_fix_steps, learned_fix_topics, already_covered, confidence, reason',
 ].join('\n');
 
 const DEV_FEED_SANITIZER_PROMPT = [
@@ -7173,6 +7304,15 @@ const KNOWN_JSON_KEYS = [
   'learned_fix_steps',
   'learned_fix_topics',
   'already_covered',
+  'matched_doc_id',
+  'doc_reply',
+  'is_reusable',
+  'kb_kind',
+  'kb_title',
+  'kb_body',
+  'kb_topics',
+  'has_drift',
+  'drifted_items',
 ];
 
 function unescapeLooseJsonString(s) {
@@ -7501,6 +7641,17 @@ async function proposeOrApplyTags(thread, proposedTagNames, confidence, reason, 
   // Strict safety: NEVER auto-touch legacy threads, NEVER auto-apply uncertain tags or closing tags without confirmation
   if (threadRow && threadRow.is_legacy) {
     log(`[TAG LEGACY PROTECT] Refusing to touch tags on pre-existing thread #${thread.name}`);
+    return 'skipped';
+  }
+
+  if (runtime.shadowModeEnabled) {
+    await logShadowAction(
+      thread.guild,
+      'Auto-Tag',
+      `<#${thread.id}> (**${truncate(thread.name, 80)}**)`,
+      `Would ${mustAskConfirm ? 'propose' : 'apply'} tags: ${finalNames.map((n) => `\`${n}\``).join(', ')} (confidence: \`${confidence}\`)`,
+      reason
+    );
     return 'skipped';
   }
 
@@ -9302,6 +9453,8 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
     faq: null,
     quickFix: null,
     quickFixReply: '',
+    doc: null,
+    docReply: '',
     updateReply: '',
     learnedFix: null,
     alreadyCovered: false,
@@ -9341,13 +9494,19 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
         .join('\n')
     : '(none)';
 
+  const matchedDocs = opts.allowExternalDoc !== false ? searchExternalDocsForText(guildId, text, 2, 1600) : [];
+  const docCatalog = matchedDocs.length
+    ? matchedDocs.map((d) => `- ${d.id} | "${truncate(d.title, 80)}" (${d.url}):\n  ${truncate(d.excerpt, 650)}`).join('\n')
+    : '';
+
   const canQuickFix = opts.allowQuickFix !== false && runtime.quickFixEnabled && activeQfs.length > 0;
   const canFaq = opts.allowFaq !== false && runtime.autoFaqEnabled && activeFaqs.length > 0;
+  const canDoc = opts.allowExternalDoc !== false && runtime.autoFaqEnabled && matchedDocs.length > 0;
   const canFixLearning = opts.allowFixLearning === true && runtime.chatFixLearningEnabled && runtime.quickFixEnabled && stripped.length >= 22;
   const bugEligible = isChatMessageEligibleForBugOffer(text, hasMedia);
   const canBug = opts.allowBug !== false && runtime.chatBugOfferEnabled && bugEligible;
   const canUpdate = opts.allowUpdate !== false && runtime.autoUpdateResponderEnabled;
-  if (!canQuickFix && !canFaq && !canFixLearning && !canBug && !canUpdate) return empty;
+  if (!canQuickFix && !canFaq && !canDoc && !canFixLearning && !canBug && !canUpdate) return empty;
 
   const devDigest = canUpdate ? getDevFeedDigest(guildId, 8) : '';
   const recentContext = String(opts.recentContext || '').trim();
@@ -9355,6 +9514,7 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
     `Allowed Intents: ${[
       canQuickFix ? 'quick_fix' : null,
       canFaq ? 'faq' : null,
+      canDoc ? 'external_doc' : null,
       canFixLearning ? 'community_fix' : null,
       canBug ? 'bug_report' : null,
       canUpdate ? 'update_status' : null,
@@ -9366,14 +9526,15 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
     (recentContext ? `RECENT CHANNEL CONTEXT:\n${truncate(recentContext, 1000)}\n\n` : '') +
     `SAVED QUICK FIXES (match semantically when a user hits one of these bugs):\n${qfCatalog}\n\n` +
     `ACTIVE SERVER FAQS:\n${faqCatalog}\n\n` +
+    (docCatalog ? `EXTERNAL DOCUMENTATION EXCERPTS:\n${docCatalog}\n\n` : '') +
     (devDigest ? `DEV UPDATES & RELEASE CONTEXT (public-safe facts ONLY):\n${truncate(devDigest, 1200)}\n\n` : '') +
     `USER MESSAGE:\n"${truncate(text, 750)}"\n\n` +
     'Return ONLY the JSON object.';
 
   try {
-    const res = await analyzeWithFallback(GENERAL_CHAT_AI_PROMPT, prompt, trimMiddle(prompt, 4200), [], null, true, 'fast');
+    const res = await analyzeWithFallback(GENERAL_CHAT_AI_PROMPT, prompt, trimMiddle(prompt, 4500), [], null, true, 'fast');
     const data = parseSummary(res.text);
-    const intent = ['quick_fix', 'faq', 'community_fix', 'bug_report', 'update_status', 'none'].includes(
+    const intent = ['quick_fix', 'faq', 'external_doc', 'community_fix', 'bug_report', 'update_status', 'none'].includes(
       String(data?.chat_intent || '').trim().toLowerCase()
     )
       ? String(data.chat_intent).trim().toLowerCase()
@@ -9384,7 +9545,9 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
     const reason = String(data?.reason || '').trim();
     const faqId = String(data?.matched_faq_id || '').trim();
     const qfId = String(data?.matched_quick_fix_id || '').trim();
+    const docId = String(data?.matched_doc_id || '').trim();
     const quickFixReply = String(data?.quick_fix_reply || '').trim();
+    const docReply = String(data?.doc_reply || '').trim();
     const updateReply = String(data?.update_reply || '').trim();
     const alreadyCovered = data?.already_covered === true || String(data?.already_covered || '').toLowerCase() === 'true';
     const learnedTitle = String(data?.learned_bug_title || '').trim();
@@ -9393,11 +9556,15 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
 
     const faq = intent === 'faq' && faqId ? dbGetFaqById(guildId, faqId) : null;
     const quickFix = intent === 'quick_fix' && qfId ? dbGetQuickFixById(guildId, qfId) : null;
+    const doc = intent === 'external_doc' && docId ? matchedDocs.find((d) => d.id === docId) || matchedDocs[0] || null : null;
 
     if (intent === 'quick_fix' && (!quickFix || !quickFix.enabled || !canQuickFix)) {
       return { ...empty, reason, provider: res.provider };
     }
     if (intent === 'faq' && (!faq || !faq.enabled || !canFaq)) {
+      return { ...empty, reason, provider: res.provider };
+    }
+    if (intent === 'external_doc' && (!doc || !canDoc || docReply.length < 15)) {
       return { ...empty, reason, provider: res.provider };
     }
     if (intent === 'community_fix' && (!canFixLearning || alreadyCovered || learnedTitle.length < 5 || learnedSteps.length < 20)) {
@@ -9414,6 +9581,8 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
       faq,
       quickFix,
       quickFixReply,
+      doc,
+      docReply,
       updateReply,
       learnedFix:
         intent === 'community_fix'
@@ -9507,13 +9676,19 @@ async function evaluateGeneralChatMessageWithAi(message) {
   const res = await classifyGeneralChatWithAi(message.guildId, text, hasMedia, {
     allowFaq: faqReady,
     allowQuickFix: quickFixReplyReady,
+    allowExternalDoc: faqReady,
     allowBug: bugOfferReady,
     allowUpdate: updateReady,
     allowFixLearning: fixLearningReady,
     recentContext,
   });
 
-  if (res.confidence !== 'high' || res.intent === 'none') return false;
+  if (res.confidence !== 'high' || res.intent === 'none') {
+    if (!isStaff && stripped.length >= 16 && (/\?/.test(text) || /\b(how|where|why|can i|help|error|issue|problem|not working|doesn'?t work|kaise|kaha|kyu)\b/i.test(text))) {
+      recordCoverageGap(message.guildId, message.channel, text, res.reason || `intent=${res.intent}, conf=${res.confidence}`);
+    }
+    return false;
+  }
 
   // 1. Silent Community Fix Learning from #general -> queues 1-tap Staff Approval Card (NEVER clutters #general!)
   if (res.intent === 'community_fix' && res.learnedFix && fixLearningReady) {
@@ -9611,12 +9786,18 @@ async function evaluateGeneralChatMessageWithAi(message) {
     faqChannelLastTrigger.set(chId, now);
     faqEntryChannelLastTrigger.set(entryKey, now);
 
+    if (runtime.shadowModeEnabled) {
+      await logShadowAction(message.guild, '#general Quick Fix', `<#${chId}> (${message.author.username})`, `Matched \`${matchedQf.id}\` — ${truncate(replyBody, 450)}`, res.reason);
+      return true;
+    }
+
     const btnRow = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId(`chat_report:create:${chId}:${message.id}:${userId}`)
         .setLabel('Still Broken? Report Bug')
         .setStyle(ButtonStyle.Primary)
         .setEmoji('🐛'),
+      ...buildFeedbackButtons(),
       new ButtonBuilder()
         .setCustomId(`faq_dismiss:${userId}:qf_${matchedQf.id}`)
         .setLabel('Dismiss')
@@ -9628,7 +9809,7 @@ async function evaluateGeneralChatMessageWithAi(message) {
       .reply({
         content:
           `🛠️ **Quick Fix — ${truncate(matchedQf.title, 100)}:**\n${truncate(replyBody, 1750)}\n` +
-          `-# 🤖 AI-Matched Quick Fix (\`${matchedQf.id}\`) • Tap **Still Broken? Report Bug** if this didn't solve it`,
+          `-# 🤖 AI-Matched Quick Fix (\`${matchedQf.id}\`) • Tap 👍/👎 or **Still Broken? Report Bug**`,
         components: [btnRow],
         flags: MessageFlags.SuppressNotifications,
         allowedMentions: { repliedUser: false, parse: [] },
@@ -9636,6 +9817,7 @@ async function evaluateGeneralChatMessageWithAi(message) {
       .catch(() => null);
 
     if (!sent) return false;
+    recordAiReplyForFeedback(sent.id, message.guildId, chId, message.id, 'quick_fix', matchedQf.id);
     try {
       db.prepare('UPDATE quick_fixes SET uses_count = uses_count + 1 WHERE guild_id = ? AND id = ?').run(
         message.guildId,
@@ -9644,6 +9826,51 @@ async function evaluateGeneralChatMessageWithAi(message) {
     } catch (_) {}
     recordChatChannelStat(message.channel, 'faqHits');
     log(`[AUTO-QUICKFIX CHAT] Replied with "${matchedQf.id}" in #${message.channel.name} for ${message.author.username} via ${res.provider}`);
+    return true;
+  }
+
+  // 2b. External Documentation RAG Auto-Reply
+  if (res.intent === 'external_doc' && res.doc && res.docReply && faqReady) {
+    const typing = startTypingLoop(message.channel, null, 'general-doc');
+    let guarded = null;
+    try {
+      guarded = await guardPublicAiOutput(res.docReply, {
+        contextLabel: 'general-chat external_doc',
+        guildId: message.guildId,
+        allowMarkdown: true,
+      });
+    } finally {
+      typing.stop();
+    }
+    if (!guarded || !guarded.safe || !guarded.text) return false;
+    if (runtime.shadowModeEnabled) {
+      await logShadowAction(message.guild, '#general External Doc', `<#${chId}> (${message.author.username})`, `Doc "${res.doc.title}": ${truncate(guarded.text, 450)}`, res.reason);
+      return true;
+    }
+    faqChannelLastTrigger.set(chId, now);
+    const docRow = new ActionRowBuilder().addComponents(
+      ...buildFeedbackButtons(),
+      new ButtonBuilder()
+        .setCustomId(`faq_dismiss:${userId}:doc_${res.doc.id}`)
+        .setLabel('Dismiss')
+        .setStyle(ButtonStyle.Secondary)
+        .setEmoji('🗑️')
+    );
+    const sent = await message
+      .reply({
+        content:
+          `📖 **From Docs (${truncate(res.doc.title, 70)}):**\n${truncate(guarded.text, 1650)}\n` +
+          `🔗 <${res.doc.url}>\n` +
+          `-# 🤖 Docs AI • Tap 👍/👎 to help improve answers`,
+        components: [docRow],
+        flags: MessageFlags.SuppressNotifications,
+        allowedMentions: { repliedUser: false, parse: [] },
+      })
+      .catch(() => null);
+    if (!sent) return false;
+    recordAiReplyForFeedback(sent.id, message.guildId, chId, message.id, 'external_doc', res.doc.id);
+    recordChatChannelStat(message.channel, 'faqHits');
+    log(`[EXTERNAL DOC AI] Answered from "${res.doc.title}" in #${message.channel.name} for ${message.author.username}`);
     return true;
   }
 
@@ -9663,8 +9890,13 @@ async function evaluateGeneralChatMessageWithAi(message) {
       log(`[UPDATE RESPONDER BLOCKED] Pre-send privacy filter blocked reply in #${message.channel.name}: ${guarded?.reason || 'unsafe'}`);
       return false;
     }
+    if (runtime.shadowModeEnabled) {
+      await logShadowAction(message.guild, '#general Update Status', `<#${chId}> (${message.author.username})`, truncate(guarded.text, 450), res.reason);
+      return true;
+    }
     updateResponderChannelCd.set(chId, now);
     const dismissRow = new ActionRowBuilder().addComponents(
+      ...buildFeedbackButtons(),
       new ButtonBuilder()
         .setCustomId(`faq_dismiss:${userId}:update_status`)
         .setLabel('Dismiss')
@@ -9680,6 +9912,7 @@ async function evaluateGeneralChatMessageWithAi(message) {
       })
       .catch(() => null);
     if (sent) {
+      recordAiReplyForFeedback(sent.id, message.guildId, chId, message.id, 'update_status', 'update_status');
       log(`[UPDATE RESPONDER] Answered update/ETA question in #${message.channel.name} for ${message.author.username} via ${res.provider} (guarded via ${guarded.provider || 'local'})`);
       return true;
     }
@@ -9692,6 +9925,11 @@ async function evaluateGeneralChatMessageWithAi(message) {
     const entryKey = `${chId}:${matched.id}`;
     if (now - (faqEntryChannelLastTrigger.get(entryKey) || 0) < entryCdMs) {
       return false;
+    }
+
+    if (runtime.shadowModeEnabled) {
+      await logShadowAction(message.guild, '#general Auto-FAQ', `<#${chId}> (${message.author.username})`, `Would reply with FAQ \`${matched.id}\` ("${matched.title}")`, res.reason);
+      return true;
     }
 
     faqChannelLastTrigger.set(chId, now);
@@ -9709,6 +9947,7 @@ async function evaluateGeneralChatMessageWithAi(message) {
       );
     }
     dismissRow.addComponents(
+      ...buildFeedbackButtons(),
       new ButtonBuilder()
         .setCustomId(`faq_dismiss:${userId}:${matched.id}`)
         .setLabel('Dismiss')
@@ -9716,7 +9955,7 @@ async function evaluateGeneralChatMessageWithAi(message) {
         .setEmoji('🗑️')
     );
 
-    const footer = `\n-# 🤖 Auto-FAQ (\`${matched.id}\`) • Tap Dismiss if not what you meant`;
+    const footer = `\n-# 🤖 Auto-FAQ (\`${matched.id}\`) • Tap 👍/👎 or Dismiss`;
     const sent = await message
       .reply({
         content: truncate(matched.answer, 1880) + footer,
@@ -9727,6 +9966,7 @@ async function evaluateGeneralChatMessageWithAi(message) {
       .catch(() => null);
 
     if (!sent) return false;
+    recordAiReplyForFeedback(sent.id, message.guildId, chId, message.id, 'faq', matched.id);
     try {
       db.prepare('UPDATE faq_entries SET uses_count = uses_count + 1, last_triggered_ms = ? WHERE guild_id = ? AND id = ?').run(
         now,
@@ -9783,6 +10023,11 @@ async function evaluateGeneralChatMessageWithAi(message) {
         return Boolean(sentRef);
       }
       return false;
+    }
+
+    if (runtime.shadowModeEnabled) {
+      await logShadowAction(message.guild, '#general Bug Offer', `<#${chId}> (${message.author.username})`, `Would offer 1-tap Bug Report for: "${truncate(text, 220)}"`, verify.reason || res.reason);
+      return true;
     }
 
     chatBugOfferUserCd.set(userId, now);
@@ -10914,6 +11159,7 @@ async function handleChatReportButton(interaction) {
     }
 
     chatReportCompleted.set(lockKey, { threadId: res.thread.id, atMs: Date.now() });
+    if (interaction.message?.id) markFeedbackEscalated(interaction.message.id);
     return interaction
       .editReply({
         content: `✅ Created bug report <#${res.thread.id}> for <@${bundle.reporterUser.id}> *(bundled **${bundle.reporterMsgs.length}** msg${bundle.reporterMsgs.length === 1 ? '' : 's'} & **${bundle.attachments.length}** file${bundle.attachments.length === 1 ? '' : 's'})* — please continue there!`,
@@ -11397,6 +11643,18 @@ async function handleDuplicateTriageDecision(thread, tagInfo, { validOpenGhIssue
 
   const dupTagObj = findPreferredForumTag(thread.parent, ['DUPLICATE', 'DUP']);
   const isHighDup = dupConfidence === 'high';
+
+  if (runtime.shadowModeEnabled && isHighDup && runtime.githubDupAutoTagEnabled) {
+    const targetRef = validOpenGhIssue ? validOpenGhIssue.issue_key : `<#${dupId}>`;
+    await logShadowAction(
+      thread.guild,
+      runtime.autoMergeDuplicatesEnabled ? 'Auto-Merge Duplicate' : 'Auto-Tag Duplicate',
+      `<#${thread.id}> (**${truncate(thread.name, 80)}**)`,
+      `Would mark DUPLICATE${runtime.autoMergeDuplicatesEnabled ? ' & merge' : ''} -> ${targetRef}`,
+      dupReason
+    );
+    return 'none';
+  }
 
   if (isHighDup && runtime.githubDupAutoTagEnabled) {
     // Optional Auto-Merge (default OFF via /config auto-merge):
@@ -13158,6 +13416,13 @@ const DASHBOARD_BOOL_SETTINGS = {
   public_board: { dbKey: 'public_board_enabled', get: () => runtime.publicBoardEnabled },
   ticket_dm_transcript: { dbKey: 'ticket_dm_transcript_enabled', get: () => runtime.ticketDmTranscriptEnabled },
   support_hours: { dbKey: 'support_hours_enabled', get: () => runtime.supportHoursEnabled },
+  shadow_mode: { dbKey: 'shadow_mode_enabled', get: () => runtime.shadowModeEnabled },
+  ticket_kb_learning: { dbKey: 'ticket_kb_learning_enabled', get: () => runtime.ticketKbLearningEnabled },
+  sla_alerts: { dbKey: 'sla_alerts_enabled', get: () => runtime.slaAlertsEnabled },
+  pr_triage: { dbKey: 'pr_triage_enabled', get: () => runtime.prTriageEnabled },
+  discussions_sync: { dbKey: 'discussions_sync_enabled', get: () => runtime.discussionsSyncEnabled },
+  docs_drift_alerts: { dbKey: 'docs_drift_alerts_enabled', get: () => runtime.docsDriftAlertsEnabled },
+  inbound_webhook_relay: { dbKey: 'inbound_webhook_relay_enabled', get: () => runtime.inboundWebhookRelayEnabled },
 };
 
 const DASHBOARD_INT_SETTINGS = {
@@ -13175,6 +13440,8 @@ const DASHBOARD_INT_SETTINGS = {
   support_tz_offset_min: { dbKey: 'support_tz_offset_min', min: -720, max: 840, get: () => runtime.supportTzOffsetMin },
   support_start_hour: { dbKey: 'support_start_hour', min: 0, max: 23, get: () => runtime.supportStartHour },
   support_end_hour: { dbKey: 'support_end_hour', min: 0, max: 23, get: () => runtime.supportEndHour },
+  sla_ticket_hours: { dbKey: 'sla_ticket_hours', min: 1, max: 168, get: () => runtime.slaTicketHours },
+  sla_high_bug_hours: { dbKey: 'sla_high_bug_hours', min: 1, max: 336, get: () => runtime.slaHighBugHours },
 };
 
 function pruneDashboardAuthStores() {
@@ -13471,6 +13738,7 @@ function buildDashboardBootstrapPayload(sess) {
         dev_notify_role: runtime.devNotifyRoleByGuild[guildId] || '',
         bug_forum: runtime.bugForumByGuild[guildId] || '',
         suggestion_forum: runtime.suggestionForumByGuild[guildId] || '',
+        discussions_forum: runtime.discussionsForumByGuild[guildId] || '',
         ticket_category: runtime.ticketCategoryByGuild[guildId] || '',
         ticket_keywords: getTicketKeywordsForGuild(guildId).join(', '),
         ticket_transcript_channel: runtime.ticketTranscriptChannelByGuild[guildId] || '',
@@ -13512,6 +13780,14 @@ function buildDashboardBootstrapPayload(sess) {
     staffNotes,
     auditLogs,
     snoozes,
+    coverageGaps: dbGetCoverageGaps(guildId, 30, true),
+    externalDocs: dbGetExternalDocs(guildId, false).map((d) => ({ id: d.id, url: d.url, title: d.title, chars_count: d.chars_count, enabled: Boolean(d.enabled), last_synced_ms: d.last_synced_ms, last_error: d.last_error })),
+    webhookEvents: db ? db.prepare('SELECT * FROM webhook_events ORDER BY received_at_ms DESC LIMIT 25').all() : [],
+    integrations: {
+      githubWebhookSet: Boolean(runtime.githubWebhookSecret),
+      inboundWebhookSet: Boolean(runtime.inboundWebhookSecret),
+      mcpApiKeySet: Boolean(runtime.mcpApiKey),
+    },
   };
 }
 
@@ -13658,6 +13934,8 @@ function renderDashboardAppHtml() {
     <button class="tab" data-tab="quickfixes">🛠️ Quick Fixes</button>
     <button class="tab" data-tab="skills">📘 Playbook (skills.md)</button>
     <button class="tab" data-tab="bugs">🐛 Bugs &amp; Memory</button>
+    <button class="tab" data-tab="playground">🧪 Playground &amp; Gaps</button>
+    <button class="tab" data-tab="integrations">🔌 Integrations &amp; Docs</button>
     <button class="tab" data-tab="logs">📜 Audit Logs</button>
   </nav>
 
@@ -13675,6 +13953,7 @@ let EDITING_QF = null;
 let EDITING_MACRO = null;
 let EDITING_PANEL = null;
 let LOG_FILTER = 'all';
+let PLAYGROUND_RES = null;
 let BUG_SEARCH = '';
 let CH_SEARCH = '';
 let CH_FILTER = 'all';
@@ -13718,8 +13997,15 @@ const SETTING_INFO = {
   assist_mode: ['Bug Intake Assistant Mode', 'Controls whether the bot asks reporters for missing repro details (version, steps, screenshots). OFF = disabled, MANUAL = /assist start per thread, AUTO = automatic on new vague bugs.', 'Steps back automatically if a staff member replies.', 'Recommended: AUTO.'],
   confirm_mode: ['Tag Confirmation Mode', 'Uncertain & Closing Only: auto-applies clear open tags (BUG/priority) and asks confirmation for uncertain or closing tags (FIXED/DUPLICATE). Always: asks before every tag edit.', 'Protects against wrong tag changes.', 'Recommended: Uncertain & Closing Only.'],
   dev_feed_mode: ['Private Dev Channel Capture Mode', 'Auto-Filter: watches dev messages in Private Dev Feed channels and extracts ONLY public-safe progress/ETA summaries (stripping names, jokes & private talk). Zero-Leak (📢): captures zero private messages unless staff react with 📢.', 'Public Update channels (#announces, #sneakpeeks) are always read.', 'Recommended: Auto-Filter (or 📢 Only for maximum privacy).'],
-  channels_tree: ['Unified Category & Channel Access Tree', 'Each Discord Category can be Active or Excluded. Individual channels inside can Inherit from their category, explicitly ✅ Include (overrides an excluded category!), or 🚫 Exclude.', 'Configured bot channels (Dev Alert, Confirm, Log, Bug Forum, Chat AI, Dev Feed) are automatically protected even inside an excluded category!', 'Tip: Exclude || STAFF, and #duckhelper stays active automatically!'],
+  channels_tree: ['Unified Category & Channel Access Tree', 'Each Discord Category can be Active or Excluded. Individual channels inside can Inherit from their category, explicitly ✅ Include (overrides an excluded category!), or 🚫 Exclude.', 'Configured bot channels (Dev Alert, Confirm, Log, Bug Forum, Chat AI, Dev Feed) are automatically protected even inside an excluded category!', 'Tip: Exclude a STAFF category, and your configured bot channel stays active automatically!'],
   cmd_perms: ['Role-Based Command Permissions', 'Grant Discord roles access to Staff commands, Bot-Settings Admin toggles, AI Triage commands, or @Bot mentions — without giving them Discord Manage Messages or Administrator.', 'Security Lock: API keys (/config key-add), /backup, /selfedit, and editing these Permissions ALWAYS require real Discord Administrator.', 'Only real Discord Administrators can modify this card.'],
+  shadow_mode: ['Dry-Run / Shadow Mode', 'Logs every #general reply, auto-tag, and duplicate merge to your Staff Audit Log channel WITHOUT posting publicly or editing tags.', 'Ideal for safely testing AI behavior on a busy server.', 'Recommended: Turn ON while tuning, then OFF for live automation.'],
+  ticket_kb_learning: ['Auto-Draft KB / FAQ from Closed Tickets', 'When a built-in support ticket with 3+ messages closes, AI distills the resolution (privacy-scrubbed) and sends a 1-tap Save as FAQ / Quick Fix card to staff.', 'Zero public spam — staff always approve first.', 'Recommended: ON.'],
+  sla_alerts: ['Response SLA Timers & Escalation', 'Monitors unanswered open tickets and unclaimed HIGH PRIORITY bugs every 15m and alerts Dev Alerts once if breached.', 'Automatically pauses timers outside your configured Support Hours.', 'Recommended: ON if you use Tickets or priority tags.'],
+  pr_triage: ['PR Triage & CODEOWNERS Routing', 'Calculates PR size (XS–XL), reads .github/CODEOWNERS from repo cache to ping linked Discord devs, and posts a concise skills.md diff check in Dev Alerts.', 'Instant via /hooks/github or fallback 15m ETag poll.', 'Recommended: ON for active GitHub repos.'],
+  discussions_sync: ['GitHub Discussions <-> Discord Forum Sync', 'Mirrors GitHub Discussions and replies into your selected Discussions Forum channel and pushes Discord replies back via GraphQL.', 'Requires GITHUB_TOKEN with Discussions write permission and a Discussions Forum channel below.', 'Recommended: ON if your repo uses GitHub Discussions.'],
+  docs_drift_alerts: ['Auto-Docs Drift Alerts', 'Checks newly pushed code diffs against your saved FAQs, Quick Fixes, and skills.md sections, alerting devs whenever documentation becomes outdated.', 'Only alerts on real contradictions.', 'Recommended: ON.'],
+  inbound_webhook_relay: ['Relay Inbound Webhooks to Staff Log', 'Forwards verified generic inbound webhook deliveries (/hooks/inbound) into your Staff Audit Log channel.', 'All deliveries are always saved to SQLite audit logs.', 'Recommended: ON.'],
   thresholds: ['Thresholds & Cooldowns', 'Fine-tune alert milestones, sticky poll quiet/cooldown timing, FAQ & Update Responder cooldowns, Support Hours, and log retention.', 'Sticky Quiet (s) = quiet time before sliding poll; Sticky Min Msgs = messages buried before moving; Sticky Cooldown (s) = minimum gap between reposts.', 'Click Save Settings at the bottom after editing numbers.']
 };
 
@@ -13746,7 +14032,10 @@ const TOGGLE_GROUPS = [
       ['permalink_preview', 'GitHub #L Permalink Code Previews', 'Auto-expands pasted GitHub #L14-L32 links with syntax highlighting'],
       ['secret_scanner', 'Secret & Token Leak Auto-Scanner', 'Deletes leaked tokens/keys & DMs user rotation steps'],
       ['nl_commands', 'Natural-Language AI Commands (@Bot)', 'Allow staff to run safe actions via natural chat + Confirm button'],
-      ['public_board', 'Public Roadmap & Known-Issues Page (/board)', 'Read-only community status page at /board (no login, zero private data)'],
+      ['public_board', 'Public Roadmap & SEO Solved Archive (/board & /solved)', 'Read-only status board at /board + Google-indexed /solved/<id> Q&A pages'],
+      ['pr_triage', 'PR Triage & CODEOWNERS Auto-Routing', 'Labels PR size (XS–XL), routes CODEOWNERS to Discord devs & checks skills.md'],
+      ['discussions_sync', 'GitHub Discussions <-> Discord Forum Sync', 'Bidirectionally mirrors GitHub Discussions & comments with a Discord Forum'],
+      ['docs_drift_alerts', 'Auto-Docs Drift Alerts on Commits', 'Flags outdated FAQs, Quick Fixes, or skills.md sections when code changes'],
     ]
   },
   {
@@ -13763,6 +14052,9 @@ const TOGGLE_GROUPS = [
       ['sticky_poll', 'Sticky Poll Bar (Me too / Notify / Devs)', 'Keeps interactive vote/notify bar at bottom of open threads'],
       ['stale_nudge', 'Stale Waiting-on-OP Nudges (48h / 7d)', 'Nudges silent OP after 48h & flags staff after 7d'],
       ['ticket_dm_transcript', 'DM Ticket HTML Transcript on Close', 'DMs standalone HTML transcript to the opener when a built-in ticket closes'],
+      ['ticket_kb_learning', 'Auto-Draft FAQ/Quick-Fix from Closed Tickets', 'Sends 1-tap KB approval cards to staff when resolved tickets close'],
+      ['sla_alerts', 'Response SLA Timers & Escalation', 'Alerts Dev Alerts if open tickets or HIGH PRIORITY bugs go unanswered past SLA'],
+      ['shadow_mode', 'Dry-Run / Shadow Mode (Safe Testing)', 'Logs #general replies, auto-tags & dup merges to Staff Log instead of posting live'],
       ['support_hours', 'Scheduled Support Hours / Away Notice', 'Shows away message on new tickets outside configured support hours'],
       ['ticket_bug_tracking', 'Track External Bug-Report Ticket Channels', 'Indexes third-party ticket bot channels as bugs (off if using built-in Tickets)'],
     ]
@@ -13776,6 +14068,7 @@ const TOGGLE_GROUPS = [
       ['deepwiki', 'DeepWiki MCP Semantic Search', 'Queries DeepWiki alongside local code cache during summaries'],
       ['auto_backup', 'Weekly Auto-Backup (WAL SQLite)', 'Posts verified SQLite backup to staff log channel weekly'],
       ['auto_digest', 'Weekly Zero-AI Staff Digest', 'Posts weekly backlog & triage digest to staff channel'],
+      ['inbound_webhook_relay', 'Relay Inbound Webhooks to Staff Log', 'Posts verified /hooks/inbound webhook events to your Staff Log channel'],
     ]
   }
 ];
@@ -14006,6 +14299,14 @@ panelRoot.addEventListener('click', function(e) {
   if (btn.dataset.action === 'addNote') return addNote();
   if (btn.dataset.noteDel) return deleteNote(Number(btn.dataset.noteDel));
   if (btn.dataset.logCat) { LOG_FILTER = btn.dataset.logCat; return render(); }
+  if (btn.dataset.action === 'runPlayground') return runPlaygroundTest();
+  if (btn.dataset.gapDismiss) return dismissCoverageGap(Number(btn.dataset.gapDismiss));
+  if (btn.dataset.gapPromote) { const p = btn.dataset.gapPromote.split(':'); return promoteCoverageGap(Number(p[0]), p[1]); }
+  if (btn.dataset.action === 'addExtDoc') return addExternalDoc();
+  if (btn.dataset.docSync) return syncExternalDoc(btn.dataset.docSync);
+  if (btn.dataset.docDel) return deleteExternalDoc(btn.dataset.docDel);
+  if (btn.dataset.saveSecret) return saveIntegrationSecret(btn.dataset.saveSecret, false);
+  if (btn.dataset.clearSecret) return saveIntegrationSecret(btn.dataset.clearSecret, true);
 });
 
 function render() {
@@ -14019,6 +14320,8 @@ function render() {
   else if (ACTIVE_TAB === 'quickfixes') panelRoot.innerHTML = renderQuickFixes();
   else if (ACTIVE_TAB === 'skills') panelRoot.innerHTML = renderSkills();
   else if (ACTIVE_TAB === 'bugs') panelRoot.innerHTML = renderBugs();
+  else if (ACTIVE_TAB === 'playground') panelRoot.innerHTML = renderPlaygroundTab();
+  else if (ACTIVE_TAB === 'integrations') panelRoot.innerHTML = renderIntegrationsTab();
   else if (ACTIVE_TAB === 'logs') panelRoot.innerHTML = renderLogs();
 }
 
@@ -14278,15 +14581,18 @@ function renderSettings() {
           '<div class="field"><label>Update Reply CD (s)</label><input id="int_update_responder_cooldown_sec" type="number" min="30" max="7200" value="' + s.ints.update_responder_cooldown_sec + '" ' + dis + '/></div>' +
           '<div class="field"><label>TZ Offset (min)</label><input id="int_support_tz_offset_min" type="number" min="-720" max="840" value="' + s.ints.support_tz_offset_min + '" ' + dis + '/></div>' +
         '</div>' +
-        '<div class="grid g2">' +
-          '<div class="field"><label>Support Start Hour (0–23)</label><input id="int_support_start_hour" type="number" min="0" max="23" value="' + s.ints.support_start_hour + '" ' + dis + '/></div>' +
-          '<div class="field"><label>Support End Hour (0–23)</label><input id="int_support_end_hour" type="number" min="0" max="23" value="' + s.ints.support_end_hour + '" ' + dis + '/></div>' +
+        '<div class="grid g4">' +
+          '<div class="field"><label>Support Start (0–23)</label><input id="int_support_start_hour" type="number" min="0" max="23" value="' + s.ints.support_start_hour + '" ' + dis + '/></div>' +
+          '<div class="field"><label>Support End (0–23)</label><input id="int_support_end_hour" type="number" min="0" max="23" value="' + s.ints.support_end_hour + '" ' + dis + '/></div>' +
+          '<div class="field"><label>Ticket SLA (h)</label><input id="int_sla_ticket_hours" type="number" min="1" max="168" value="' + (s.ints.sla_ticket_hours || 4) + '" ' + dis + '/></div>' +
+          '<div class="field"><label>High Bug SLA (h)</label><input id="int_sla_high_bug_hours" type="number" min="1" max="336" value="' + (s.ints.sla_high_bug_hours || 24) + '" ' + dis + '/></div>' +
         '</div>' +
         '<div class="field"><label>🌙 Support Away Message</label><input id="set_support_away_msg" type="text" value="' + esc(s.support_away_msg || '') + '" ' + dis + '/></div>' +
       '</div>' +
       '<div>' +
         '<div class="field"><label>🐛 Primary Bug Reports Forum</label><select id="ch_bug_forum" ' + dis + '>' + forumOpts(s.channels.bug_forum) + '</select></div>' +
         '<div class="field"><label>💡 Primary Suggestions Forum</label><select id="ch_sug_forum" ' + dis + '>' + forumOpts(s.channels.suggestion_forum) + '</select></div>' +
+        '<div class="field"><label>💬 GitHub Discussions Mirror Forum</label><select id="ch_disc_forum" ' + dis + '>' + forumOpts(s.channels.discussions_forum) + '</select></div>' +
         '<div class="field"><label>🚨 Dev Alert Channel (Impact, CI, Auto-Drafts)</label><select id="ch_alert" ' + dis + '>' + chOpts(s.channels.alert_channel) + '</select></div>' +
         '<div class="field"><label>🏷️ Tag Confirmation Channel</label><select id="ch_confirm" ' + dis + '>' + chOpts(s.channels.confirm_channel) + '</select></div>' +
         '<div class="field"><label>📜 Staff Audit Log Channel</label><select id="ch_log" ' + dis + '>' + chOpts(s.channels.log_channel) + '</select></div>' +
@@ -14382,6 +14688,8 @@ async function saveAdvancedSettings() {
       support_tz_offset_min: Number(document.getElementById('int_support_tz_offset_min').value),
       support_start_hour: Number(document.getElementById('int_support_start_hour').value),
       support_end_hour: Number(document.getElementById('int_support_end_hour').value),
+      sla_ticket_hours: Number(document.getElementById('int_sla_ticket_hours').value),
+      sla_high_bug_hours: Number(document.getElementById('int_sla_high_bug_hours').value),
       db_retention_days: Number(document.getElementById('int_db_retention_days').value),
     },
     channels: {
@@ -14392,6 +14700,7 @@ async function saveAdvancedSettings() {
       dev_notify_role: document.getElementById('ch_role').value,
       bug_forum: document.getElementById('ch_bug_forum').value,
       suggestion_forum: document.getElementById('ch_sug_forum').value,
+      discussions_forum: document.getElementById('ch_disc_forum').value,
       ticket_category: document.getElementById('ch_ticket_cat').value,
       ticket_keywords: document.getElementById('ch_ticket_kw').value,
       chat_monitor_channels: Array.from(DRAFT_CH.chatMon),
@@ -14909,6 +15218,204 @@ function renderLogs() {
   '</div>';
 }
 
+
+function renderPlaygroundTab() {
+  const an = STATE.analytics || {};
+  const gaps = STATE.coverageGaps || [];
+  const deflStr = an.deflectionRatePct != null ? (an.deflectionRatePct + '%') : '—';
+  const resHtml = PLAYGROUND_RES
+    ? '<div style="margin-top:12px;padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:10px">' +
+        '<div class="flex" style="margin-bottom:8px">' +
+          '<span class="pill ' + (PLAYGROUND_RES.intent === 'none' ? 'muted' : 'ok') + '">Intent: ' + esc(PLAYGROUND_RES.intent) + '</span>' +
+          '<span class="pill">Confidence: ' + esc(PLAYGROUND_RES.confidence) + '</span>' +
+          '<span class="pill ' + (PLAYGROUND_RES.prefilterPassed ? 'ok' : 'warn') + '">Pre-Filter: ' + (PLAYGROUND_RES.prefilterPassed ? 'PASSED' : 'WOULD SKIP') + '</span>' +
+          (PLAYGROUND_RES.provider ? '<span class="pill muted">' + esc(PLAYGROUND_RES.provider) + '</span>' : '') +
+        '</div>' +
+        (PLAYGROUND_RES.reason ? '<div class="row-sub" style="margin-bottom:8px"><strong>AI Reason:</strong> ' + esc(PLAYGROUND_RES.reason) + '</div>' : '') +
+        (PLAYGROUND_RES.previewReply ? '<div style="white-space:pre-wrap;font-size:13px;padding:10px;background:var(--card);border-radius:8px;border:1px solid var(--border)">' + esc(PLAYGROUND_RES.previewReply) + '</div>' : '<div class="muted" style="font-size:12.5px">No public reply would be sent for this message.</div>') +
+      '</div>'
+    : '';
+
+  const gapRows = gaps.map(function(g) {
+    return '<tr>' +
+      '<td><strong>' + esc(g.sample_question) + '</strong><div class="row-sub">#' + esc(g.channel_name || 'chat') + ' • Last asked ' + fmtAgo(g.last_seen_ms) + (g.last_reason ? ' • ' + esc(g.last_reason) : '') + '</div></td>' +
+      '<td><span class="pill warn">' + g.ask_count + 'x</span></td>' +
+      '<td style="white-space:nowrap">' +
+        '<button class="btn sm primary" data-gap-promote="' + g.id + ':faq">📚 Save FAQ</button> ' +
+        '<button class="btn sm" data-gap-promote="' + g.id + ':quick_fix">🛠️ Quick Fix</button> ' +
+        '<button class="btn sm danger" data-gap-dismiss="' + g.id + '">Dismiss</button>' +
+      '</td>' +
+    '</tr>';
+  }).join('') || '<tr><td colspan="3" class="muted">No unanswered coverage gaps logged yet!</td></tr>';
+
+  return '<div class="grid g4" style="margin-bottom:14px">' +
+      '<div class="card"><div class="stat-lbl">AI Deflection Rate (30d)</div><div class="stat-val" style="color:var(--ok)">' + deflStr + '</div><div class="row-sub">' + (an.totalAiReplies || 0) + ' AI replies • ' + (an.escalatedCount || 0) + ' escalated</div></div>' +
+      '<div class="card"><div class="stat-lbl">Answer Feedback (30d)</div><div class="stat-val">👍 ' + (an.upvotes || 0) + ' / 👎 ' + (an.downvotes || 0) + '</div><div class="row-sub">Live ratings on #general AI replies</div></div>' +
+      '<div class="card"><div class="stat-lbl">Open Coverage Gaps</div><div class="stat-val">' + gaps.length + '</div><div class="row-sub">Clustered unanswered questions</div></div>' +
+      '<div class="card"><div class="stat-lbl">Shadow Mode</div><div class="stat-val">' + (STATE.settings.bools.shadow_mode ? '👻 ON' : '🟢 LIVE') + '</div><div class="row-sub">Toggle in Toggles &amp; Settings</div></div>' +
+    '</div>' +
+    '<div class="card" style="margin-bottom:14px">' +
+      '<h2>🧪 AI Test Playground (Dry-Run Sandbox)</h2>' +
+      '<div class="row-sub" style="margin-bottom:10px">Test how DevHelper classifies any #general message against your live FAQs, Quick Fixes, External Docs, and Dev Feed — zero Discord messages sent.</div>' +
+      '<div class="field"><label>Sample User Message</label><textarea id="pg_msg" rows="3" placeholder="e.g. my app keeps logging me out every 5 seconds after updating"></textarea></div>' +
+      '<div class="field"><label>Optional Recent Chat Context</label><input id="pg_ctx" type="text" placeholder="e.g. UserA: anyone else having playback stops?" /></div>' +
+      '<div class="flex" style="justify-content:space-between">' +
+        '<label style="font-size:13px"><input type="checkbox" id="pg_media" /> Simulate attached screenshot/media</label>' +
+        '<button class="btn primary" id="pgRunBtn" data-action="runPlayground">▶ Run Dry-Run Test</button>' +
+      '</div>' +
+      resHtml +
+    '</div>' +
+    '<div class="card">' +
+      '<h2>📉 Coverage-Gap Analytics — Unanswered Questions (' + gaps.length + ')</h2>' +
+      '<div class="table-wrap"><table><thead><tr><th>Question Cluster</th><th>Asked</th><th>Actions</th></tr></thead><tbody>' + gapRows + '</tbody></table></div>' +
+    '</div>';
+}
+
+async function runPlaygroundTest() {
+  const msgEl = document.getElementById('pg_msg');
+  const ctxEl = document.getElementById('pg_ctx');
+  const medEl = document.getElementById('pg_media');
+  const btn = document.getElementById('pgRunBtn');
+  const message = (msgEl ? msgEl.value : '').trim();
+  if (!message) return toast('Enter a message to test', true);
+  if (btn) btn.disabled = true;
+  try {
+    PLAYGROUND_RES = await api('/api/dashboard/playground', {
+      method: 'POST',
+      body: JSON.stringify({ message: message, context: ctxEl ? ctxEl.value : '', hasMedia: Boolean(medEl && medEl.checked) }),
+    });
+    render();
+    const m2 = document.getElementById('pg_msg');
+    if (m2) m2.value = message;
+  } catch (e) { toast(e.message, true); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+async function dismissCoverageGap(id) {
+  try {
+    await api('/api/dashboard/gap/dismiss', { method: 'POST', body: JSON.stringify({ id: id }) });
+    toast('Gap dismissed');
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function promoteCoverageGap(id, kind) {
+  const gap = (STATE.coverageGaps || []).find(function(g) { return g.id === id; });
+  const defTitle = gap ? gap.sample_question.slice(0, 80) : '';
+  const title = prompt('Title for new ' + (kind === 'quick_fix' ? 'Quick Fix' : 'Auto-FAQ') + ':', defTitle);
+  if (!title) return;
+  const content = prompt('Answer / Fix Steps to save:');
+  if (!content) return;
+  try {
+    await api('/api/dashboard/gap/promote', { method: 'POST', body: JSON.stringify({ id: id, kind: kind, title: title, content: content }) });
+    toast('Saved to ' + (kind === 'quick_fix' ? 'Quick Fixes' : 'Auto-FAQs') + '!');
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderIntegrationsTab() {
+  const dis = STATE.session.isAdmin ? '' : 'disabled';
+  const realDis = STATE.session.isRealAdmin ? '' : 'disabled';
+  const rawBase = String(STATE.bot.dashboardBaseUrl || location.origin || '');
+  const baseUrl = rawBase.endsWith('/') ? rawBase.slice(0, -1) : rawBase;
+  const integ = STATE.integrations || {};
+  const docs = STATE.externalDocs || [];
+  const evs = STATE.webhookEvents || [];
+
+  const docRows = docs.map(function(d) {
+    return '<tr>' +
+      '<td><strong>' + esc(d.title) + '</strong><div class="row-sub"><a href="' + esc(d.url) + '" target="_blank" rel="noreferrer">' + esc(d.url) + '</a></div></td>' +
+      '<td>' + Math.round((d.chars_count || 0) / 100) / 10 + 'k chars' + (d.last_error ? '<div class="row-sub" style="color:var(--danger)">' + esc(d.last_error) + '</div>' : '<div class="row-sub">Synced ' + fmtAgo(d.last_synced_ms) + '</div>') + '</td>' +
+      '<td style="white-space:nowrap">' +
+        '<button class="btn sm" data-doc-sync="' + esc(d.id) + '" ' + dis + '>↻ Sync</button> ' +
+        '<button class="btn sm danger" data-doc-del="' + esc(d.id) + '" ' + dis + '>Del</button>' +
+      '</td>' +
+    '</tr>';
+  }).join('') || '<tr><td colspan="3" class="muted">No external docs indexed yet. Add your public documentation site or raw Markdown URL above!</td></tr>';
+
+  const secRow = function(key, label, urlPath, isSet, hint) {
+    return '<div class="row" style="flex-direction:column;align-items:stretch">' +
+      '<div class="flex" style="justify-content:space-between"><strong>' + esc(label) + '</strong><span class="pill ' + (isSet ? 'ok' : 'muted') + '">' + (isSet ? '🔐 Secret Configured' : 'Not Configured') + '</span></div>' +
+      '<div class="row-sub mono">Endpoint: <code>' + esc(baseUrl + urlPath) + '</code>' + (hint ? ' — ' + esc(hint) : '') + '</div>' +
+      '<div class="flex" style="margin-top:6px">' +
+        '<input type="text" id="sec_' + esc(key) + '" placeholder="Paste new secret (min 12 chars, stored AES-256-GCM encrypted)..." style="flex:1" ' + realDis + ' />' +
+        '<button class="btn sm primary" data-save-secret="' + esc(key) + '" ' + realDis + '>Save</button>' +
+        (isSet ? '<button class="btn sm danger" data-clear-secret="' + esc(key) + '" ' + realDis + '>Clear</button>' : '') +
+      '</div>' +
+    '</div>';
+  };
+
+  const evRows = evs.map(function(e) {
+    return '<tr><td class="mono muted">' + fmtAgo(e.received_at_ms) + '</td><td><span class="pill">' + esc(e.source) + '</span></td><td class="mono">' + esc(e.event_type) + '</td><td>' + esc(e.summary) + '</td></tr>';
+  }).join('') || '<tr><td colspan="4" class="muted">No inbound webhook deliveries received yet.</td></tr>';
+
+  return '<div class="card" style="margin-bottom:14px">' +
+      '<h2>📖 External Docs / URL Ingestion (RAG — ' + docs.length + ')</h2>' +
+      '<div class="row-sub" style="margin-bottom:10px">Index public documentation sites or raw Markdown URLs (SSRF-protected). DevHelper automatically uses matching excerpts in #general AI, Tickets, and @Bot Q&amp;A.</div>' +
+      '<div class="flex" style="margin-bottom:12px">' +
+        '<input id="ext_doc_url" type="text" placeholder="https://docs.example.com/guide" style="flex:2" ' + dis + ' />' +
+        '<input id="ext_doc_title" type="text" placeholder="Optional title" style="flex:1" ' + dis + ' />' +
+        '<button class="btn primary" data-action="addExtDoc" ' + dis + '>+ Ingest URL</button>' +
+      '</div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Document</th><th>Status</th><th>Actions</th></tr></thead><tbody>' + docRows + '</tbody></table></div>' +
+    '</div>' +
+    '<div class="grid g2" style="margin-bottom:14px">' +
+      '<div class="card">' +
+        '<h2>🔌 Webhooks &amp; Built-In MCP Server</h2>' +
+        '<div class="row-sub" style="margin-bottom:8px">Only Real Discord Administrators can save/clear integration secrets. Secrets are stored AES-256-GCM encrypted.</div>' +
+        secRow('github_webhook', 'GitHub Webhook Receiver', '/hooks/github', integ.githubWebhookSet, 'HMAC X-Hub-Signature-256 (push, issues, PRs, releases, discussions)') +
+        secRow('inbound_webhook', 'Generic Inbound Webhook', '/hooks/inbound', integ.inboundWebhookSet, 'X-Webhook-Secret or X-Hub-Signature-256') +
+        secRow('mcp_api_key', 'Built-In MCP Server (IDE Bridge)', '/mcp', integ.mcpApiKeySet, 'Authorization: Bearer <key> (MCP-compatible IDEs & AI clients)') +
+      '</div>' +
+      '<div class="card">' +
+        '<h2>🌐 Public SEO Solved Threads &amp; Roadmap</h2>' +
+        '<div class="row-sub" style="margin-bottom:10px">When Public Roadmap is enabled in Toggles &amp; Settings, Google can index your solved community fixes with structured QAPage JSON-LD:</div>' +
+        '<div class="row"><div><div class="row-title">🗺️ Known Issues &amp; Roadmap</div><div class="row-sub mono"><a href="/board" target="_blank">' + esc(baseUrl + '/board') + '</a></div></div><span class="pill ' + (STATE.settings.bools.public_board ? 'ok' : 'muted') + '">' + (STATE.settings.bools.public_board ? 'LIVE' : 'OFF') + '</span></div>' +
+        '<div class="row"><div><div class="row-title">✅ SEO Solved Threads Archive</div><div class="row-sub mono"><a href="/solved" target="_blank">' + esc(baseUrl + '/solved') + '</a></div></div><span class="pill ' + (STATE.settings.bools.public_board ? 'ok' : 'muted') + '">' + (STATE.settings.bools.public_board ? 'LIVE' : 'OFF') + '</span></div>' +
+        '<div class="row"><div><div class="row-title">🧠 MCP Server JSON-RPC Endpoint</div><div class="row-sub mono">' + esc(baseUrl + '/mcp') + ' (7 read-only tools)</div></div><span class="pill ' + (integ.mcpApiKeySet ? 'ok' : 'muted') + '">' + (integ.mcpApiKeySet ? 'READY' : 'SET KEY') + '</span></div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="card">' +
+      '<h2>📥 Recent Inbound Webhook Deliveries (' + evs.length + ')</h2>' +
+      '<div class="table-wrap"><table><thead><tr><th>When</th><th>Source</th><th>Event</th><th>Summary</th></tr></thead><tbody>' + evRows + '</tbody></table></div>' +
+    '</div>';
+}
+
+async function addExternalDoc() {
+  const url = (document.getElementById('ext_doc_url')?.value || '').trim();
+  const title = (document.getElementById('ext_doc_title')?.value || '').trim();
+  if (!url) return toast('Enter a public documentation URL', true);
+  try {
+    const r = await api('/api/dashboard/doc/add', { method: 'POST', body: JSON.stringify({ url: url, title: title }) });
+    toast('Ingested "' + r.title + '" (' + r.chars + ' chars)');
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+async function syncExternalDoc(id) {
+  try {
+    const r = await api('/api/dashboard/doc/sync', { method: 'POST', body: JSON.stringify({ id: id }) });
+    toast('Re-synced "' + r.title + '"');
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+async function deleteExternalDoc(id) {
+  try {
+    await api('/api/dashboard/doc/delete', { method: 'POST', body: JSON.stringify({ id: id }) });
+    toast('Removed doc');
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+async function saveIntegrationSecret(key, clear) {
+  const el = document.getElementById('sec_' + key);
+  const val = clear ? '' : (el ? el.value : '').trim();
+  if (!clear && val.length < 12) return toast('Secret must be at least 12 characters', true);
+  try {
+    await api('/api/dashboard/integration/secret', { method: 'POST', body: JSON.stringify({ key: key, value: val }) });
+    toast(clear ? 'Cleared ' + key : 'Saved encrypted ' + key);
+    await loadData(false);
+  } catch (e) { toast(e.message, true); }
+}
+
 async function triggerSync() {
   const btn = document.getElementById('syncBtn');
   btn.disabled = true;
@@ -15157,6 +15664,7 @@ async function handleDashboardHttpRequest(req, res, parsedUrl) {
         updateGuildMap('dev_notify_roles', runtime.devNotifyRoleByGuild, body.channels.dev_notify_role, 'dev_role');
         updateGuildMap('bug_forums', runtime.bugForumByGuild, body.channels.bug_forum, 'bug_forum');
         updateGuildMap('suggestion_forums', runtime.suggestionForumByGuild, body.channels.suggestion_forum, 'sug_forum');
+        updateGuildMap('discussions_forums', runtime.discussionsForumByGuild, body.channels.discussions_forum, 'disc_forum');
         updateGuildMap('ticket_categories', runtime.ticketCategoryByGuild, body.channels.ticket_category, 'ticket_cat');
 
         if (body.channels.ticket_keywords !== undefined) {
@@ -15439,6 +15947,124 @@ async function handleDashboardHttpRequest(req, res, parsedUrl) {
       return sendDashboardJson(res, 200, { ok: true, message: `Posted "${panel.name}" to Discord!` });
     }
 
+
+    // 4j. AI Test Playground (Dry-Run Classifier Preview — zero Discord messages sent!)
+    if (pathname === '/api/dashboard/playground') {
+      const sampleText = String(body.message || '').trim().slice(0, 900);
+      const recentCtx = String(body.context || '').trim().slice(0, 1000);
+      const hasMedia = Boolean(body.hasMedia);
+      if (!sampleText) return sendDashboardJson(res, 400, { ok: false, error: 'Enter a sample message to test.' });
+
+      const prefilterPassed = passesGeneralChatAiPrefilter(guildId, sampleText, hasMedia);
+      const cls = await classifyGeneralChatWithAi(guildId, sampleText, hasMedia, {
+        bypassBudget: true,
+        allowFaq: true,
+        allowQuickFix: true,
+        allowExternalDoc: true,
+        allowBug: true,
+        allowUpdate: true,
+        allowFixLearning: true,
+        recentContext: recentCtx,
+      });
+
+      let previewReply = '';
+      if (cls.intent === 'faq' && cls.faq) previewReply = cls.faq.answer;
+      else if (cls.intent === 'quick_fix' && cls.quickFix) previewReply = cls.quickFixReply || cls.quickFix.steps;
+      else if (cls.intent === 'external_doc' && cls.doc) previewReply = cls.docReply;
+      else if (cls.intent === 'update_status') previewReply = cls.updateReply;
+      else if (cls.intent === 'community_fix' && cls.learnedFix) previewReply = `Detected Fix: ${cls.learnedFix.title}\n${cls.learnedFix.steps}`;
+
+      return sendDashboardJson(res, 200, {
+        ok: true,
+        prefilterEnabled: runtime.generalAiPrefilterEnabled,
+        prefilterPassed,
+        intent: cls.intent,
+        confidence: cls.confidence,
+        reason: cls.reason,
+        provider: cls.provider,
+        matchedFaq: cls.faq ? { id: cls.faq.id, title: cls.faq.title } : null,
+        matchedQuickFix: cls.quickFix ? { id: cls.quickFix.id, title: cls.quickFix.title } : null,
+        matchedDoc: cls.doc ? { id: cls.doc.id, title: cls.doc.title, url: cls.doc.url } : null,
+        learnedFix: cls.learnedFix || null,
+        previewReply: previewReply ? scrubSensitiveAndPrivateText(previewReply, { stripNonGithubUrls: false }).slice(0, 1400) : '',
+      });
+    }
+
+    // 4k. Coverage-Gap Analytics Actions (Dismiss / Promote to FAQ or Quick Fix)
+    if (pathname === '/api/dashboard/gap/dismiss') {
+      const id = Number(body.id);
+      if (!id) return sendDashboardJson(res, 400, { ok: false, error: 'Missing gap ID' });
+      db.prepare("UPDATE coverage_gaps SET status = 'dismissed' WHERE guild_id = ? AND id = ?").run(guildId, id);
+      return sendDashboardJson(res, 200, { ok: true });
+    }
+    if (pathname === '/api/dashboard/gap/promote') {
+      const id = Number(body.id);
+      const kind = body.kind === 'quick_fix' ? 'quick_fix' : 'faq';
+      const title = String(body.title || '').trim().slice(0, 115);
+      const content = String(body.content || '').trim().slice(0, 1800);
+      if (!id || !title || !content) return sendDashboardJson(res, 400, { ok: false, error: 'Title and Answer/Steps are required.' });
+      const baseId = title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 26) || `gap_${id}`;
+      if (kind === 'faq') {
+        let fid = baseId;
+        if (dbGetFaqById(guildId, fid)) fid = `${baseId.slice(0, 22)}_${crypto.randomBytes(2).toString('hex')}`;
+        db.prepare(
+          `INSERT INTO faq_entries (id, guild_id, title, answer, match_groups_json, require_question, enabled, cooldown_sec, uses_count, last_triggered_ms, created_by, updated_at_ms)
+           VALUES (?, ?, ?, ?, '[]', 1, 1, ?, 0, 0, ?, ?)`
+        ).run(fid, guildId, title, content, runtime.faqDefaultCooldownSec || DEFAULT_FAQ_COOLDOWN_SEC, actor, Date.now());
+      } else {
+        let qid = baseId;
+        if (dbGetQuickFixById(guildId, qid)) qid = `${baseId.slice(0, 22)}_${crypto.randomBytes(2).toString('hex')}`;
+        db.prepare(
+          `INSERT INTO quick_fixes (id, guild_id, title, steps, match_groups_json, enabled, uses_count, worked_count, failed_count, created_by, updated_at_ms)
+           VALUES (?, ?, ?, ?, '[]', 1, 0, 0, 0, ?, ?)`
+        ).run(qid, guildId, title, content, actor, Date.now());
+      }
+      db.prepare("UPDATE coverage_gaps SET status = 'resolved' WHERE guild_id = ? AND id = ?").run(guildId, id);
+      addAuditLog(guildId, 'config', actor, `gap:${id}`, 'open', `Promoted to ${kind}`, title);
+      return sendDashboardJson(res, 200, { ok: true });
+    }
+
+    // 4l. External Docs URL Ingestion CRUD (Admin)
+    if (pathname === '/api/dashboard/doc/add') {
+      if (!sess.isAdmin) return sendDashboardJson(res, 403, { ok: false, error: 'Admin permission required.' });
+      const r = await syncExternalDocUrl(guildId, body.url, body.title || '');
+      if (!r.ok) return sendDashboardJson(res, 400, { ok: false, error: r.error });
+      addAuditLog(guildId, 'config', actor, `ext_doc:${r.id}`, '', r.title, `Synced ${r.chars} chars`);
+      return sendDashboardJson(res, 200, r);
+    }
+    if (pathname === '/api/dashboard/doc/sync') {
+      if (!sess.isAdmin) return sendDashboardJson(res, 403, { ok: false, error: 'Admin permission required.' });
+      const doc = db.prepare('SELECT * FROM external_docs WHERE guild_id = ? AND id = ?').get(guildId, String(body.id || ''));
+      if (!doc) return sendDashboardJson(res, 404, { ok: false, error: 'Document not found.' });
+      const r = await syncExternalDocUrl(guildId, doc.url, doc.title, doc.id);
+      if (!r.ok) return sendDashboardJson(res, 400, { ok: false, error: r.error });
+      return sendDashboardJson(res, 200, r);
+    }
+    if (pathname === '/api/dashboard/doc/delete') {
+      if (!sess.isAdmin) return sendDashboardJson(res, 403, { ok: false, error: 'Admin permission required.' });
+      db.prepare('DELETE FROM external_docs WHERE guild_id = ? AND id = ?').run(guildId, String(body.id || ''));
+      return sendDashboardJson(res, 200, { ok: true });
+    }
+
+    // 4m. Webhook & MCP Secret Management (Real Discord Admin ONLY — encrypted at rest!)
+    if (pathname === '/api/dashboard/integration/secret') {
+      if (!sess.isRealAdmin) return sendDashboardJson(res, 403, { ok: false, error: 'Real Discord Administrator permission is required to manage webhook/MCP secrets.' });
+      const keyName = String(body.key || '').trim().toLowerCase();
+      if (!['github_webhook', 'inbound_webhook', 'mcp_api_key'].includes(keyName)) {
+        return sendDashboardJson(res, 400, { ok: false, error: 'Unsupported integration secret key.' });
+      }
+      const val = String(body.value || '').trim();
+      if (!val) {
+        dbDeleteSecret(keyName);
+      } else {
+        if (val.length < 12) return sendDashboardJson(res, 400, { ok: false, error: 'Secret must be at least 12 characters.' });
+        dbSetSecret(keyName, val, actor);
+      }
+      reloadRuntimeConfig();
+      addAuditLog(guildId, 'config', actor, `secret:${keyName}`, '', val ? 'Updated (encrypted)' : 'Cleared', 'Managed via Web Dashboard Integrations');
+      return sendDashboardJson(res, 200, { ok: true, key: keyName, set: Boolean(val) });
+    }
+
     return sendDashboardJson(res, 404, { ok: false, error: 'Unknown dashboard endpoint' });
   }
 
@@ -15453,16 +16079,16 @@ async function handleDashboardHttpRequest(req, res, parsedUrl) {
 
 function scrubSensitiveAndPrivateText(rawText, { stripNonGithubUrls = true } = {}) {
   let out = redactSecrets(String(rawText || ''));
-  // Scrub Spotify sp_dc cookies, emails, phone numbers, and Discord pings/channel tags
+  // Scrub session cookies, emails, phone numbers, and Discord pings/channel tags
   out = out
-    .replace(/\bsp_dc\s*[:=]\s*\S+/gi, '[REDACTED_COOKIE]')
+    .replace(/\b(?:session_?id|auth_?token|sp_dc|connect\.sid)\s*[:=]\s*\S+/gi, '[REDACTED_COOKIE]')
     .replace(/\bAQ[A-Za-z0-9_-]{40,}\b/g, '[REDACTED_TOKEN]')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
     .replace(/(?:^|\s)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{3,4})[\s.-]\d{3,4}[\s.-]\d{3,4}\b/g, ' [REDACTED_PHONE]')
     .replace(/<@!?\d{15,22}>/g, 'the team')
     .replace(/<@&\d{15,22}>/g, 'the team')
     .replace(/<#\d{15,22}>/g, 'a channel')
-    .replace(/\b#(staff-[\w-]+|duckhelper[\w-]*|admin[\w-]*|mod[\w-]*)\b/gi, 'internal chat');
+    .replace(/\b#(staff-[\w-]+|admin[\w-]*|mod[\w-]*)\b/gi, 'internal chat');
   if (stripNonGithubUrls) {
     out = out.replace(/https?:\/\/[^\s)>]+/gi, (u) => (/^https:\/\/github\.com\//i.test(u) ? u : '[link removed]'));
   }
@@ -16024,12 +16650,15 @@ async function runTicketAiFirstResponder(channel, ticket, panel) {
     .map((q) => `- ${q.title}: ${truncate(q.steps.replace(/\s+/g, ' '), 240)}`)
     .join('\n');
   const devDigest = getDevFeedDigest(ticket.guild_id, 6);
+  const extDocs = searchExternalDocsForText(ticket.guild_id, ansText, 2, 1200);
+  const extDocsBlock = extDocs.map((d) => `- ${d.title} (${d.url}): ${truncate(d.excerpt, 520)}`).join('\n');
 
   const prompt =
     `Support Panel: "${panel.name}"\n` +
     `User Intake Answers:\n${truncate(ansText, 1200)}\n\n` +
     `SERVER FAQS:\n${faqs || '(none)'}\n\n` +
     `SAVED QUICK FIXES:\n${qfs || '(none)'}\n\n` +
+    (extDocsBlock ? `EXTERNAL DOCS EXCERPTS:\n${extDocsBlock}\n\n` : '') +
     `LATEST DEV UPDATES & RELEASES:\n${truncate(devDigest || '(none)', 900)}\n\n` +
     'Give a friendly, concise 2–5 bullet AI first-response to help this user immediately using ONLY verified facts above. If the issue needs a human staff member or dev, say so clearly and ask for any 1–2 missing details (like app version, device, or screenshot) so staff can help faster. Never invent ETAs or fake fixes.';
 
@@ -16358,6 +16987,11 @@ async function closeTicketWorkflow(channel, ticket, closedByUser, reason = '') {
     .catch(() => {});
 
   addAuditLog(ticket.guild_id, 'team', actorTag, `ticket-#${numStr}`, 'open', 'closed', cleanReason || 'Closed ticket');
+  if (runtime.ticketKbLearningEnabled && count >= 3) {
+    draftKbFromClosedTicket(channel, updatedTicket, panel).catch((e) =>
+      console.warn(new Date().toISOString(), `[TICKET KB WARN] #${numStr}: ${e.message}`)
+    );
+  }
   return { ok: true, count };
 }
 
@@ -16671,6 +17305,13 @@ function computeSupportAnalytics(guildId) {
     const topStaff = db
       .prepare('SELECT actor_name, COUNT(*) AS actions FROM team_activity WHERE guild_id = ? AND at_ms >= ? GROUP BY actor_name ORDER BY actions DESC LIMIT 5')
       .all(gid, now - 30 * 86400 * 1000);
+    const fbAgg = db
+      .prepare('SELECT COUNT(*) AS total, COALESCE(SUM(upvotes),0) AS up, COALESCE(SUM(downvotes),0) AS down, COALESCE(SUM(escalated),0) AS esc FROM answer_feedback WHERE guild_id = ? AND created_at_ms >= ?')
+      .get(gid, now - 30 * 86400 * 1000) || { total: 0, up: 0, down: 0, esc: 0 };
+    const openGaps = db.prepare("SELECT COUNT(*) AS c FROM coverage_gaps WHERE guild_id = ? AND status = 'open'").get(gid)?.c || 0;
+    const totalAiReplies = Number(fbAgg.total || 0);
+    const escalatedCount = Number(fbAgg.esc || 0);
+    const deflectionRatePct = totalAiReplies > 0 ? Math.max(0, Math.min(100, Math.round(((totalAiReplies - escalatedCount) / totalAiReplies) * 100))) : null;
     return {
       openTickets,
       closedTickets,
@@ -16681,10 +17322,1155 @@ function computeSupportAnalytics(guildId) {
       fixed7d,
       fixed30d,
       topStaff,
+      totalAiReplies,
+      upvotes: Number(fbAgg.up || 0),
+      downvotes: Number(fbAgg.down || 0),
+      escalatedCount,
+      deflectionRatePct,
+      openCoverageGaps: openGaps,
     };
   } catch (_) {
     return empty;
   }
+}
+
+
+// ===========================================================================
+// v12.32.0 — Support Intelligence, GitHub Webhooks & PR Triage, Discussions
+// Sync, Docs Drift, Shadow Mode, SEO /solved, External Docs RAG,
+// Generic Inbound Webhook Bridge & Built-in MCP Server
+// ===========================================================================
+
+async function logShadowAction(guild, category, target, previewText, reason = '') {
+  if (!guild) return false;
+  const emb = new EmbedBuilder()
+    .setColor(0x9b59b6)
+    .setTitle(`👻 [SHADOW MODE] ${truncate(category, 80)}`)
+    .setDescription(
+      `**Target:** ${truncate(target, 160)}\n` +
+        `**Preview:** ${truncate(previewText, 900)}` +
+        (reason ? `\n**Reason:** ${truncate(reason, 220)}` : '')
+    )
+    .setFooter({ text: 'Shadow / Dry-Run Mode is ON — no public message or tag mutation was executed' })
+    .setTimestamp();
+  await sendToStaffLogChannel(guild, '', [emb]).catch(() => {});
+  addAuditLog(guild.id, 'config', 'bot (shadow)', target, '', `[SHADOW] ${category}`, truncate(previewText, 240));
+  log(`[SHADOW MODE] ${category} on ${target}: ${truncate(previewText, 120)}`);
+  return true;
+}
+
+function normalizeGapFingerprint(rawText) {
+  const tokens = String(rawText || '')
+    .toLowerCase()
+    .replace(/https?:\/\/\S+|<a?:\w+:\d+>|<@!?\d+>|<#\d+>/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w))
+    .slice(0, 6)
+    .sort();
+  if (tokens.length === 0) return '';
+  return tokens.join('_').slice(0, 96);
+}
+
+function recordCoverageGap(guildId, channel, rawQuestion, reason = '') {
+  if (!db || !guildId || !rawQuestion) return false;
+  const fp = normalizeGapFingerprint(rawQuestion);
+  if (!fp || fp.length < 4) return false;
+  const cleanQ = scrubSensitiveAndPrivateText(String(rawQuestion).replace(/\s+/g, ' ').trim(), { stripNonGithubUrls: true }).slice(0, 320);
+  if (cleanQ.length < 14) return false;
+  const now = Date.now();
+  try {
+    db.prepare(
+      `INSERT INTO coverage_gaps (guild_id, fingerprint, sample_question, channel_id, channel_name, ask_count, last_reason, status, first_seen_ms, last_seen_ms)
+       VALUES (?, ?, ?, ?, ?, 1, ?, 'open', ?, ?)
+       ON CONFLICT(guild_id, fingerprint) DO UPDATE SET
+         ask_count = coverage_gaps.ask_count + 1,
+         sample_question = excluded.sample_question,
+         last_reason = excluded.last_reason,
+         last_seen_ms = excluded.last_seen_ms,
+         status = CASE WHEN coverage_gaps.status = 'dismissed' THEN 'dismissed' ELSE 'open' END`
+    ).run(String(guildId), fp, cleanQ, String(channel?.id || ''), String(channel?.name || ''), truncate(reason, 200), now, now);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function dbGetCoverageGaps(guildId, limit = 25, openOnly = true) {
+  if (!db || !guildId) return [];
+  const cap = Math.max(1, Math.min(60, Number(limit) || 25));
+  const sql = openOnly
+    ? "SELECT * FROM coverage_gaps WHERE guild_id = ? AND status = 'open' ORDER BY ask_count DESC, last_seen_ms DESC LIMIT ?"
+    : 'SELECT * FROM coverage_gaps WHERE guild_id = ? ORDER BY ask_count DESC, last_seen_ms DESC LIMIT ?';
+  return db.prepare(sql).all(String(guildId), cap);
+}
+
+function buildFeedbackButtons(upCount = 0, downCount = 0) {
+  return [
+    new ButtonBuilder()
+      .setCustomId('fb_vote:up')
+      .setLabel(upCount > 0 ? String(upCount) : 'Helpful')
+      .setStyle(ButtonStyle.Secondary)
+      .setEmoji('👍'),
+    new ButtonBuilder()
+      .setCustomId('fb_vote:down')
+      .setLabel(downCount > 0 ? String(downCount) : 'Wrong')
+      .setStyle(ButtonStyle.Secondary)
+      .setEmoji('👎'),
+  ];
+}
+
+function recordAiReplyForFeedback(replyMsgId, guildId, channelId, origMsgId, kind, refId) {
+  if (!db || !replyMsgId || !guildId) return;
+  try {
+    db.prepare(
+      `INSERT OR IGNORE INTO answer_feedback (reply_msg_id, guild_id, channel_id, orig_msg_id, kind, ref_id, upvotes, downvotes, voters_json, escalated, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 0, '{}', 0, ?)`
+    ).run(String(replyMsgId), String(guildId), String(channelId || ''), String(origMsgId || ''), String(kind || 'faq'), String(refId || ''), Date.now());
+  } catch (_) {}
+}
+
+function markFeedbackEscalated(replyMsgId) {
+  if (!db || !replyMsgId) return;
+  try {
+    db.prepare('UPDATE answer_feedback SET escalated = 1 WHERE reply_msg_id = ?').run(String(replyMsgId));
+  } catch (_) {}
+}
+
+async function handleFeedbackVoteButton(interaction) {
+  if (!db || !interaction.message?.id) {
+    return interaction.reply({ content: '⚠️ Feedback storage unavailable.', flags: MessageFlags.Ephemeral });
+  }
+  const voteType = String(interaction.customId || '').endsWith(':up') ? 'up' : 'down';
+  const msgId = String(interaction.message.id);
+  const uid = String(interaction.user.id);
+  let row = db.prepare('SELECT * FROM answer_feedback WHERE reply_msg_id = ?').get(msgId);
+  if (!row) {
+    recordAiReplyForFeedback(msgId, interaction.guildId, interaction.channelId, '', 'ai_reply', 'unknown');
+    row = db.prepare('SELECT * FROM answer_feedback WHERE reply_msg_id = ?').get(msgId);
+  }
+  const voters = safeJsonParse(row?.voters_json || '{}', {});
+  const prevVote = voters[uid] || null;
+  if (prevVote === voteType) delete voters[uid];
+  else voters[uid] = voteType;
+
+  let up = 0;
+  let down = 0;
+  for (const v of Object.values(voters)) {
+    if (v === 'up') up++;
+    else if (v === 'down') down++;
+  }
+  db.prepare('UPDATE answer_feedback SET upvotes = ?, downvotes = ?, voters_json = ? WHERE reply_msg_id = ?').run(
+    up,
+    down,
+    JSON.stringify(voters),
+    msgId
+  );
+
+  const existingRow = interaction.message.components?.[0];
+  if (existingRow && Array.isArray(existingRow.components)) {
+    const rebuilt = new ActionRowBuilder();
+    for (const c of existingRow.components) {
+      const cid = String(c.customId || '');
+      if (cid === 'fb_vote:up') {
+        rebuilt.addComponents(
+          new ButtonBuilder().setCustomId('fb_vote:up').setLabel(up > 0 ? String(up) : 'Helpful').setStyle(up > 0 ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('👍')
+        );
+      } else if (cid === 'fb_vote:down') {
+        rebuilt.addComponents(
+          new ButtonBuilder().setCustomId('fb_vote:down').setLabel(down > 0 ? String(down) : 'Wrong').setStyle(down > 0 ? ButtonStyle.Danger : ButtonStyle.Secondary).setEmoji('👎')
+        );
+      } else {
+        rebuilt.addComponents(ButtonBuilder.from(c));
+      }
+    }
+    await interaction.update({ components: [rebuilt] }).catch(() => {});
+  } else {
+    await interaction.reply({ content: voteType === 'up' ? '👍 Thanks for the feedback!' : '👎 Noted — staff will review this answer in Dashboard.', flags: MessageFlags.Ephemeral });
+  }
+}
+
+async function draftKbFromClosedTicket(channel, ticket, panel) {
+  if (!db || !channel || !ticket || !hasBackgroundBudget()) return false;
+  if (!runtime.ai && runtime.codingEndpoints.length === 0) return false;
+
+  const msgs = await channel.messages.fetch({ limit: 35 }).catch(() => null);
+  if (!msgs || msgs.size < 3) return false;
+  const transcript = [...msgs.values()]
+    .filter((m) => !m.system && (!m.author?.bot || (client.user && m.author.id === client.user.id)))
+    .sort((a, b) => (a.createdTimestamp || 0) - (b.createdTimestamp || 0))
+    .map((m) => `${m.author?.bot ? 'Bot' : (m.author.id === ticket.opener_id ? 'User' : 'Staff')}: ${truncate(m.cleanContent || '', 300)}`)
+    .filter((l) => l.length > 8)
+    .join('\n');
+  if (transcript.length < 80) return false;
+
+  const sys =
+    `You distill resolved support tickets for ${PROJECT_NAME} into reusable FAQ or Quick-Fix knowledge-base entries.\n` +
+    'Return ONLY valid JSON: {"is_reusable": true|false, "kb_kind": "faq"|"quick_fix", "kb_title": "short 3-8 word title", "kb_body": "concise neutral answer or 1-4 numbered fix steps (NO usernames, NO personal data, NO private links)", "kb_topics": "3-5 comma keywords", "reason": "1-sentence reason"}.\n' +
+    'Set is_reusable to false if the ticket was account-specific, unresolved, trivial, or already obvious.';
+  const prompt = `Panel: "${panel?.name || 'Support'}"\nClose Reason: ${ticket.close_reason || 'Resolved'}\n\nTRANSCRIPT:\n${truncate(transcript, 3600)}`;
+
+  try {
+    const res = await analyzeWithFallback(sys, prompt, trimMiddle(prompt, 2600), [], null, true, 'fast');
+    const data = parseSummary(res.text);
+    const reusable = data && (data.is_reusable === true || String(data.is_reusable).toLowerCase() === 'true');
+    const title = scrubSensitiveAndPrivateText(String(data?.kb_title || '').trim(), { stripNonGithubUrls: true });
+    const body = scrubSensitiveAndPrivateText(String(data?.kb_body || '').trim(), { stripNonGithubUrls: true });
+    if (!reusable || title.length < 5 || body.length < 20) return false;
+
+    const guarded = await guardPublicAiOutput(`${title}\n${body}`, { contextLabel: 'ticket-kb-draft', guildId: ticket.guild_id });
+    if (!guarded.safe) return false;
+
+    const draftId = crypto.randomBytes(6).toString('hex');
+    const kind = String(data?.kb_kind || '').toLowerCase() === 'quick_fix' ? 'quick_fix' : 'faq';
+    const topics = scrubSensitiveAndPrivateText(String(data?.kb_topics || '').trim(), { stripNonGithubUrls: true }).slice(0, 260);
+    pendingTicketKbDrafts.set(draftId, {
+      guildId: ticket.guild_id,
+      ticketNum: ticket.ticket_num,
+      kind,
+      title: title.slice(0, 115),
+      body: body.slice(0, 1600),
+      topics,
+      createdAtMs: Date.now(),
+    });
+
+    const numStr = String(ticket.ticket_num).padStart(4, '0');
+    const emb = new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setTitle(`📚 Auto-Drafted KB Entry from Ticket #${numStr}`)
+      .setDescription(
+        `**Suggested Type:** \`${kind === 'quick_fix' ? 'Quick Fix' : 'Auto-FAQ'}\`\n` +
+          `**Title:** ${truncate(title, 120)}\n\n` +
+          `**Draft Content:**\n${truncate(body, 1200)}` +
+          (topics ? `\n\n**Topics:** \`${truncate(topics, 200)}\`` : '')
+      )
+      .setFooter({ text: 'Privacy-scrubbed from closed ticket • 1-tap save to Knowledge Base' })
+      .setTimestamp();
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`tkb_faq:${draftId}`).setLabel('Save as FAQ').setStyle(ButtonStyle.Primary).setEmoji('📚'),
+      new ButtonBuilder().setCustomId(`tkb_qf:${draftId}`).setLabel('Save as Quick Fix').setStyle(ButtonStyle.Success).setEmoji('🛠️'),
+      new ButtonBuilder().setCustomId(`tkb_ignore:${draftId}`).setLabel('Ignore').setStyle(ButtonStyle.Secondary).setEmoji('❌')
+    );
+    await sendToConfirmChannel(channel.guild, '', [emb], [row]).catch(() => {});
+    log(`[TICKET KB DRAFT] Queued KB draft "${title}" from Ticket #${numStr}`);
+    return true;
+  } catch (e) {
+    console.warn(new Date().toISOString(), `[TICKET KB DRAFT WARN] ${e.message}`);
+    return false;
+  }
+}
+
+async function handleTicketKbButton(interaction) {
+  if (!isStaffMember(interaction.memberPermissions, interaction.member, interaction.guildId)) {
+    return interaction.reply({ content: '🔒 Staff only.', flags: MessageFlags.Ephemeral });
+  }
+  const [prefix, draftId] = String(interaction.customId || '').split(':');
+  const entry = draftId ? pendingTicketKbDrafts.get(draftId) : null;
+  if (!entry || String(entry.guildId) !== String(interaction.guildId)) {
+    return interaction.reply({ content: '⏳ That Ticket KB draft expired or was already handled.', flags: MessageFlags.Ephemeral });
+  }
+  pendingTicketKbDrafts.delete(draftId);
+
+  if (prefix === 'tkb_ignore') {
+    const emb = EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder()).setColor(0x95a5a6).setFooter({ text: `Ignored by ${interaction.user.tag}` });
+    return interaction.update({ embeds: [emb], components: [] });
+  }
+
+  await interaction.deferUpdate();
+  const baseId = entry.title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 26) || `kb_${Date.now().toString(36).slice(-5)}`;
+  const groups = entry.topics ? parseFaqKeywordSpec(entry.topics) : [];
+  try {
+    if (prefix === 'tkb_faq') {
+      let fid = baseId;
+      if (dbGetFaqById(entry.guildId, fid)) fid = `${baseId.slice(0, 22)}_${crypto.randomBytes(2).toString('hex')}`;
+      db.prepare(
+        `INSERT INTO faq_entries (id, guild_id, title, answer, match_groups_json, require_question, enabled, cooldown_sec, uses_count, last_triggered_ms, created_by, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, 1, 1, ?, 0, 0, ?, ?)`
+      ).run(fid, entry.guildId, entry.title, entry.body, JSON.stringify(groups), runtime.faqDefaultCooldownSec || DEFAULT_FAQ_COOLDOWN_SEC, `${interaction.user.tag} (ticket #${entry.ticketNum})`, Date.now());
+      const done = EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder()).setColor(0x2ecc71).setFooter({ text: `✅ Saved as FAQ "${fid}" by ${interaction.user.tag}` });
+      await interaction.editReply({ embeds: [done], components: [] }).catch(() => {});
+    } else {
+      let qid = baseId;
+      if (dbGetQuickFixById(entry.guildId, qid)) qid = `${baseId.slice(0, 22)}_${crypto.randomBytes(2).toString('hex')}`;
+      db.prepare(
+        `INSERT INTO quick_fixes (id, guild_id, title, steps, match_groups_json, enabled, uses_count, worked_count, failed_count, created_by, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, 1, 0, 0, 0, ?, ?)`
+      ).run(qid, entry.guildId, entry.title, entry.body, JSON.stringify(groups), `${interaction.user.tag} (ticket #${entry.ticketNum})`, Date.now());
+      const done = EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder()).setColor(0x2ecc71).setFooter({ text: `✅ Saved as Quick Fix "${qid}" by ${interaction.user.tag}` });
+      await interaction.editReply({ embeds: [done], components: [] }).catch(() => {});
+    }
+  } catch (e) {
+    recordError('handleTicketKbButton', e);
+    await interaction.followUp({ content: `❌ Could not save KB entry: ${e.message}`, flags: MessageFlags.Ephemeral }).catch(() => {});
+  }
+}
+
+async function runSlaEscalationTick() {
+  if (!db || isShuttingDown || !runtime.slaAlertsEnabled) return;
+  if (runtime.supportHoursEnabled && isOutsideSupportHours(Date.now())) return;
+  const now = Date.now();
+  const tktCutoff = now - Math.max(1, runtime.slaTicketHours || 4) * 3600 * 1000;
+  const bugCutoff = now - Math.max(1, runtime.slaHighBugHours || 24) * 3600 * 1000;
+
+  for (const guild of client.guilds.cache.values()) {
+    try {
+      const overdueTkts = db
+        .prepare("SELECT * FROM tickets WHERE guild_id = ? AND status = 'open' AND first_staff_reply_ms = 0 AND sla_breached_ms = 0 AND opened_at_ms > 0 AND opened_at_ms <= ? LIMIT 10")
+        .all(guild.id, tktCutoff);
+      for (const t of overdueTkts) {
+        const ch = guild.channels.cache.get(t.channel_id) || (await client.channels.fetch(t.channel_id).catch(() => null));
+        if (!ch) continue;
+        db.prepare('UPDATE tickets SET sla_breached_ms = ? WHERE id = ?').run(now, t.id);
+        const hrs = Math.round((now - Number(t.opened_at_ms)) / 3600000);
+        const roleId = runtime.devNotifyRoleByGuild[guild.id];
+        const ping = roleId ? `<@&${roleId}> ` : '';
+        const emb = new EmbedBuilder()
+          .setColor(0xe67e22)
+          .setTitle(`⏰ Ticket SLA Breached: #${String(t.ticket_num).padStart(4, '0')}`)
+          .setDescription(
+            `**Channel:** <#${t.channel_id}>\n` +
+              `**Opener:** <@${t.opener_id}>\n` +
+              `**Waiting:** **${hrs}h** without a first staff reply *(SLA target: ${runtime.slaTicketHours}h)*`
+          )
+          .setTimestamp();
+        await sendToDevAlertChannel(guild, ping, [emb], [], roleId ? { allowedMentions: { roles: [roleId] } } : { allowedMentions: { parse: [] } });
+        addAuditLog(guild.id, 'team', 'bot (sla)', `ticket-#${String(t.ticket_num).padStart(4, '0')}`, 'open', 'SLA breached', `Unreplied for ${hrs}h`);
+      }
+
+      const overdueBugs = db
+        .prepare("SELECT * FROM threads WHERE guild_id = ? AND is_excluded = 0 AND pinned = 0 AND forum_kind = 'bug' AND claimed_by_id = '' AND sla_breached_ms = 0 AND created_at_ms > 0 AND created_at_ms <= ? ORDER BY created_at_ms ASC LIMIT 15")
+        .all(guild.id, bugCutoff);
+      for (const b of overdueBugs) {
+        const tags = safeJsonParse(b.applied_tags_json, []);
+        if (!tags.some((x) => /high\s*priority/i.test(String(x)))) continue;
+        db.prepare('UPDATE threads SET sla_breached_ms = ? WHERE thread_id = ?').run(now, b.thread_id);
+        const hrs = Math.round((now - Number(b.created_at_ms)) / 3600000);
+        const emb = new EmbedBuilder()
+          .setColor(0xe74c3c)
+          .setTitle(`🚨 High-Priority Bug SLA Breached`)
+          .setDescription(
+            `**Thread:** <#${b.thread_id}> (**${truncate(b.title, 100)}**)\n` +
+              `**Tags:** ${tags.map((x) => `\`${x}\``).join(', ')}\n` +
+              `**Unclaimed For:** **${hrs}h** *(SLA target: ${runtime.slaHighBugHours}h)* — run \`/claim\` to assign a dev.`
+          )
+          .setTimestamp();
+        await sendToDevAlertChannel(guild, '', [emb]);
+        addAuditLog(guild.id, 'team', 'bot (sla)', `<#${b.thread_id}>`, 'unclaimed', 'SLA breached', `High-priority unclaimed for ${hrs}h`);
+      }
+    } catch (e) {
+      console.warn(new Date().toISOString(), `[SLA TICK WARN] ${guild.name}: ${e.message}`);
+    }
+  }
+}
+
+function isPrivateOrReservedIp(ip) {
+  const s = String(ip || '').trim().toLowerCase();
+  if (!s) return true;
+  if (s === '::1' || s === '::' || s.startsWith('fc') || s.startsWith('fd') || s.startsWith('fe80:') || s.startsWith('::ffff:127.') || s.startsWith('::ffff:10.') || s.startsWith('::ffff:192.168.') || s.startsWith('::ffff:169.254.')) return true;
+  const m = s.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+async function validatePublicDocUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || '').trim());
+  } catch (_) {
+    return { ok: false, error: 'Invalid URL format.' };
+  }
+  if (!['https:', 'http:'].includes(u.protocol)) {
+    return { ok: false, error: 'Only http:// and https:// URLs are allowed.' };
+  }
+  const host = u.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return { ok: false, error: 'Private or local hostnames are blocked.' };
+  }
+  try {
+    const addrs = await dns.promises.lookup(host, { all: true });
+    if (!addrs || addrs.length === 0) return { ok: false, error: 'Could not resolve hostname.' };
+    for (const a of addrs) {
+      if (isPrivateOrReservedIp(a.address)) {
+        return { ok: false, error: 'Blocked private/internal IP address (SSRF protection).' };
+      }
+    }
+  } catch (e) {
+    return { ok: false, error: `DNS lookup failed: ${e.message}` };
+  }
+  return { ok: true, url: u.toString() };
+}
+
+function stripHtmlToPlainText(rawBody, contentType = '') {
+  const s = String(rawBody || '');
+  if (!/html/i.test(contentType) && !/<html|<body|<div|<p>/i.test(s.slice(0, 600))) {
+    return s.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+  const titleMatch = s.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+  const text = s
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
+    .replace(/<footer[\s\S]*?<\/footer>/gi, ' ')
+    .replace(/<\/(p|div|li|h[1-6]|tr|br|section|article)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { title, text };
+}
+
+function dbGetExternalDocs(guildId, enabledOnly = false) {
+  if (!db || !guildId) return [];
+  const sql = enabledOnly
+    ? 'SELECT * FROM external_docs WHERE guild_id = ? AND enabled = 1 ORDER BY last_synced_ms DESC'
+    : 'SELECT * FROM external_docs WHERE guild_id = ? ORDER BY created_at_ms DESC';
+  return db.prepare(sql).all(String(guildId));
+}
+
+async function syncExternalDocUrl(guildId, rawUrl, customTitle = '', existingId = null) {
+  if (!db || !guildId) return { ok: false, error: 'SQLite unavailable.' };
+  const check = await validatePublicDocUrl(rawUrl);
+  if (!check.ok) return check;
+
+  const docId = existingId || crypto.createHash('sha256').update(`${guildId}:${check.url}`).digest('hex').slice(0, 12);
+  try {
+    const res = await fetch(check.url, {
+      headers: { 'User-Agent': BOT_USER_AGENT, Accept: 'text/markdown, text/plain, text/html;q=0.9, */*;q=0.5' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const finalCheck = await validatePublicDocUrl(res.url || check.url);
+    if (!finalCheck.ok) throw new Error(finalCheck.error);
+
+    const rawText = (await res.text()).slice(0, 260000);
+    const ct = String(res.headers.get('content-type') || '');
+    const stripped = stripHtmlToPlainText(rawText, ct);
+    const parsedText = typeof stripped === 'string' ? stripped : stripped.text;
+    const autoTitle = typeof stripped === 'string' ? '' : stripped.title;
+    const cleanText = scrubSensitiveAndPrivateText(parsedText, { stripNonGithubUrls: false }).slice(0, 45000);
+    if (cleanText.length < 40) throw new Error('Fetched page had almost no readable text (JS-only SPA?)');
+
+    const title = (String(customTitle || '').trim() || autoTitle || new URL(check.url).hostname).slice(0, 110);
+    const hash = crypto.createHash('sha256').update(cleanText).digest('hex').slice(0, 16);
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO external_docs (id, guild_id, url, title, content_text, content_hash, chars_count, enabled, last_synced_ms, last_error, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, '', ?)
+       ON CONFLICT(id) DO UPDATE SET
+         url = excluded.url, title = excluded.title, content_text = excluded.content_text,
+         content_hash = excluded.content_hash, chars_count = excluded.chars_count,
+         last_synced_ms = excluded.last_synced_ms, last_error = ''`
+    ).run(docId, String(guildId), check.url, title, cleanText, hash, cleanText.length, now, now);
+    log(`[EXT DOC SYNC] "${title}" (${cleanText.length} chars) synced for guild ${guildId}`);
+    return { ok: true, id: docId, title, chars: cleanText.length };
+  } catch (e) {
+    if (existingId) {
+      try { db.prepare('UPDATE external_docs SET last_error = ? WHERE id = ?').run(String(e.message).slice(0, 200), existingId); } catch (_) {}
+    }
+    return { ok: false, error: e.message };
+  }
+}
+
+function searchExternalDocsForText(guildId, queryText, limit = 2, maxTotalChars = 1500) {
+  if (!db || !guildId || !queryText) return [];
+  const docs = dbGetExternalDocs(guildId, true);
+  if (docs.length === 0) return [];
+  const signals = extractSearchSignals(queryText);
+  const terms = [...new Set([...(signals.symbolMatches || []), ...(signals.keywords || [])])].filter((t) => t.length >= 3).slice(0, 12);
+  if (terms.length === 0) return [];
+
+  const scored = [];
+  for (const d of docs) {
+    const content = String(d.content_text || '');
+    if (!content) continue;
+    const chunks = content.split(/\n\n+/).filter((p) => p.trim().length >= 25);
+    let bestScore = 0;
+    let bestChunk = '';
+    const titleLow = String(d.title || '').toLowerCase();
+    for (const chunk of chunks) {
+      const low = chunk.toLowerCase();
+      let sc = 0;
+      for (const t of terms) {
+        if (titleLow.includes(t)) sc += 6;
+        if (low.includes(t)) sc += 10;
+      }
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestChunk = chunk.trim();
+      }
+    }
+    if (bestScore >= 16 && bestChunk) {
+      scored.push({ id: d.id, title: d.title, url: d.url, score: bestScore, excerpt: bestChunk });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  const perDocCap = Math.floor(maxTotalChars / Math.max(1, Math.min(limit, scored.length || 1)));
+  return scored.slice(0, limit).map((x) => ({ ...x, excerpt: truncate(x.excerpt, perDocCap) }));
+}
+
+async function checkCommitForDocsDrift(guild, commit, displayActor) {
+  if (!db || !guild || !commit || !commit.diff_text || !runtime.docsDriftAlertsEnabled) return false;
+  if (!hasBackgroundBudget() || (!runtime.ai && runtime.codingEndpoints.length === 0)) return false;
+
+  const faqs = dbGetFaqs(guild.id, true).slice(0, 12).map((f) => `- FAQ ${f.id}: "${f.title}" -> ${truncate(f.answer.replace(/\s+/g, ' '), 160)}`).join('\n');
+  const qfs = dbGetQuickFixes(guild.id, true).slice(0, 10).map((q) => `- QuickFix ${q.id}: "${q.title}" -> ${truncate(q.steps.replace(/\s+/g, ' '), 160)}`).join('\n');
+  const skillsHeads = parseMarkdownSections(readSkillsMd()).sections.map((s) => `- skills.md ## ${s.title}: ${truncate(s.body.replace(/\s+/g, ' '), 150)}`).join('\n');
+  if (!faqs && !qfs && !skillsHeads) return false;
+
+  const sys =
+    'You detect documentation drift when a code commit changes commands, toggles, UI behavior, settings, or troubleshooting steps documented in FAQs, Quick Fixes, or skills.md.\n' +
+    'Only flag CONCRETE contradictions or newly broken instructions (never nitpick internal refactors!).\n' +
+    'Return ONLY valid JSON: {"has_drift": true|false, "drifted_items": [{"target": "FAQ id / QuickFix id / skills.md section", "reason": "why it is now outdated", "suggested_update": "concise replacement text"}]}';
+  const prompt =
+    `Commit: ${commit.repo}@${commit.sha.slice(0, 7)} by ${displayActor}\nMessage: ${truncate(commit.message, 240)}\nFiles: ${(commit.files || []).join(', ')}\n\n` +
+    `DIFF:\n${truncate(commit.diff_text, 3500)}\n\nCURRENT DOCS:\n${faqs}\n${qfs}\n${skillsHeads}`;
+
+  try {
+    const res = await analyzeWithFallback(sys, prompt, trimMiddle(prompt, 3600), [], null, true, 'fast');
+    const data = parseSummary(res.text);
+    const hasDrift = data && (data.has_drift === true || String(data.has_drift).toLowerCase() === 'true');
+    const items = Array.isArray(data?.drifted_items) ? data.drifted_items.slice(0, 3) : [];
+    if (!hasDrift || items.length === 0) return false;
+
+    const desc = items
+      .map((it) => `• **${truncate(String(it.target || 'Doc'), 80)}:** ${truncate(String(it.reason || ''), 200)}\n  *Suggested update:* ${truncate(String(it.suggested_update || ''), 280)}`)
+      .join('\n\n');
+    const emb = new EmbedBuilder()
+      .setColor(0x3498db)
+      .setTitle(`📘 Docs Drift Alert — ${commit.repo}@${commit.sha.slice(0, 7)}`)
+      .setDescription(`Commit by **${displayActor}** may have outdated these docs/FAQs:\n\n${truncate(desc, 1900)}`)
+      .setFooter({ text: 'Auto-Docs Drift Watchdog • Update in /dashboard open' })
+      .setTimestamp();
+    await sendToDevAlertChannel(guild, '', [emb]);
+    addAuditLog(guild.id, 'commits', 'bot (docs-drift)', `${commit.repo}@${commit.sha.slice(0, 7)}`, '', `${items.length} doc(s) drifted`, truncate(items[0]?.target || '', 160));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function parseCodeownersFromCache(repo) {
+  const filesDir = path.join(repoSafeDir(repo), 'files');
+  const rules = [];
+  for (const rel of ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS']) {
+    const p = path.join(filesDir, rel);
+    if (!fs.existsSync(p)) continue;
+    try {
+      const raw = fs.readFileSync(p, 'utf8');
+      for (const rawLine of raw.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const parts = line.split(/\s+/);
+        if (parts.length < 2) continue;
+        const pattern = parts[0];
+        const owners = parts.slice(1).map((o) => o.replace(/^@/, '').trim()).filter(Boolean);
+        if (owners.length > 0) rules.push({ pattern, owners });
+      }
+      if (rules.length > 0) break;
+    } catch (_) {}
+  }
+  return rules;
+}
+
+function matchCodeownersForFiles(repo, filePaths) {
+  const rules = parseCodeownersFromCache(repo);
+  if (rules.length === 0 || !Array.isArray(filePaths)) return [];
+  const matched = new Set();
+  for (const fp of filePaths) {
+    let lastOwners = [];
+    for (const r of rules) {
+      const pat = r.pattern.replace(/^\//, '');
+      const rxStr = '^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*') + (pat.endsWith('/') ? '.*' : '($|/)');
+      try {
+        if (r.pattern === '*' || new RegExp(rxStr, 'i').test(fp) || fp.toLowerCase().includes(pat.replace(/\*/g, '').toLowerCase())) {
+          lastOwners = r.owners;
+        }
+      } catch (_) {}
+    }
+    for (const o of lastOwners) matched.add(o);
+  }
+  return [...matched].slice(0, 6);
+}
+
+function computePrSizeLabel(additions, deletions) {
+  const total = (Number(additions) || 0) + (Number(deletions) || 0);
+  if (total <= 20) return 'XS';
+  if (total <= 100) return 'S';
+  if (total <= 350) return 'M';
+  if (total <= 900) return 'L';
+  return 'XL';
+}
+
+async function triagePullRequest(repo, prObj) {
+  if (!db || !runtime.prTriageEnabled || !repo || !prObj || !prObj.number) return false;
+  const prKey = `${repo}#PR${prObj.number}`;
+  const headSha = String(prObj.head?.sha || '');
+  const existing = db.prepare('SELECT head_sha, triaged_at_ms FROM pull_requests WHERE pr_key = ?').get(prKey);
+  if (existing && existing.head_sha === headSha && existing.triaged_at_ms > 0) return false;
+
+  let files = [];
+  let diffPreview = '';
+  let additions = Number(prObj.additions || 0);
+  let deletions = Number(prObj.deletions || 0);
+  try {
+    const fRes = await fetch(`https://api.github.com/repos/${repo}/pulls/${prObj.number}/files?per_page=30`, {
+      headers: githubHeaders(),
+      signal: AbortSignal.timeout(12000),
+    });
+    captureGithubRateLimit(fRes.headers);
+    if (fRes.ok) {
+      const fList = await fRes.json();
+      if (Array.isArray(fList)) {
+        files = fList.map((f) => f.filename).filter(Boolean);
+        if (!additions && !deletions) {
+          additions = fList.reduce((s, f) => s + (Number(f.additions) || 0), 0);
+          deletions = fList.reduce((s, f) => s + (Number(f.deletions) || 0), 0);
+        }
+        diffPreview = fList
+          .filter((f) => f.patch)
+          .slice(0, 6)
+          .map((f) => `--- ${f.filename} ---\n${String(f.patch).slice(0, 900)}`)
+          .join('\n\n')
+          .slice(0, 4200);
+      }
+    }
+  } catch (_) {}
+
+  const sizeLabel = computePrSizeLabel(additions, deletions);
+  const owners = matchCodeownersForFiles(repo, files);
+  const authorLogin = String(prObj.user?.login || 'unknown');
+  const htmlUrl = String(prObj.html_url || '');
+
+  let aiNotes = '';
+  if (diffPreview && hasBackgroundBudget() && (runtime.ai || runtime.codingEndpoints.length > 0)) {
+    try {
+      const prompt =
+        `PR: ${repo}#${prObj.number} — "${truncate(prObj.title || '', 140)}" by @${authorLogin} (Size: ${sizeLabel}, +${additions}/-${deletions})\n` +
+        `Files: ${files.slice(0, 12).join(', ')}\n\nDIFF:\n${diffPreview}\n\n` +
+        'Give 2–3 concise bullet points: (1) summary of change, (2) any bug/playbook/risk check against skills.md. Keep under 600 chars.';
+      const res = await analyzeWithFallback(
+        `You are a concise senior PR reviewer for ${PROJECT_NAME}. Check the PR diff for bugs and playbook compliance. Reply in short Markdown bullets.`,
+        prompt,
+        trimMiddle(prompt, 3200),
+        [],
+        null,
+        false,
+        'fast'
+      );
+      aiNotes = truncate(String(res?.text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim(), 750);
+    } catch (_) {}
+  }
+
+  db.prepare(
+    `INSERT INTO pull_requests (pr_key, repo, number, title, state, author_login, head_sha, size_label, files_json, owners_json, html_url, triaged_at_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(pr_key) DO UPDATE SET
+       title = excluded.title, state = excluded.state, head_sha = excluded.head_sha,
+       size_label = excluded.size_label, files_json = excluded.files_json,
+       owners_json = excluded.owners_json, triaged_at_ms = excluded.triaged_at_ms`
+  ).run(prKey, repo, Number(prObj.number), String(prObj.title || '').slice(0, 220), String(prObj.state || 'open'), authorLogin, headSha, sizeLabel, JSON.stringify(files.slice(0, 30)), JSON.stringify(owners), htmlUrl, Date.now());
+
+  for (const guild of client.guilds.cache.values()) {
+    const ownerMentions = [];
+    const ownerUserIds = [];
+    for (const o of owners) {
+      const link = findTeamMemberByGithub(guild.id, o, o);
+      if (link && link.discord_user_id) {
+        ownerMentions.push(`<@${link.discord_user_id}> (\`@${o}\`)`);
+        ownerUserIds.push(String(link.discord_user_id));
+      } else {
+        ownerMentions.push(`\`@${o}\``);
+      }
+    }
+    const emb = new EmbedBuilder()
+      .setColor(sizeLabel === 'XL' || sizeLabel === 'L' ? 0xe67e22 : 0x2ecc71)
+      .setTitle(`🔀 PR #${prObj.number} [${sizeLabel}]: ${truncate(prObj.title || 'Pull Request', 180)}`)
+      .setURL(htmlUrl || undefined)
+      .setDescription(
+        `**Repo:** \`${repo}\` • **Author:** \`@${authorLogin}\` • **Diff:** \`+${additions} / -${deletions}\` (${files.length} file${files.length === 1 ? '' : 's'})\n` +
+          (ownerMentions.length ? `**CODEOWNERS Reviewers:** ${ownerMentions.join(', ')}\n` : '') +
+          (aiNotes ? `\n**AI Triage & Playbook Notes:**\n${aiNotes}` : '')
+      )
+      .setFooter({ text: 'PR Triage & CODEOWNERS Router' })
+      .setTimestamp();
+    await sendToDevAlertChannel(guild, ownerUserIds.length ? `👀 Review requested: ${ownerUserIds.map((u) => `<@${u}>`).join(' ')}` : '', [emb], [], {
+      allowedMentions: ownerUserIds.length ? { users: ownerUserIds } : { parse: [] },
+    });
+    addAuditLog(guild.id, 'commits', 'bot (pr-triage)', prKey, '', `Size ${sizeLabel}`, owners.length ? `CODEOWNERS: ${owners.join(', ')}` : 'Triaged PR');
+  }
+  return true;
+}
+
+async function pollPullRequestsForRepo(repo) {
+  if (!db || !runtime.prTriageEnabled || /releases$/i.test(repo)) return 0;
+  if (githubRateLimit.remaining != null && githubRateLimit.remaining < 8 && githubRateLimit.resetAtMs && Date.now() < githubRateLimit.resetAtMs) return 0;
+  const headers = {};
+  const prevEtag = githubEtags.get(`prs:${repo}`);
+  if (prevEtag) headers['If-None-Match'] = prevEtag;
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=10`, {
+      headers: githubHeaders(headers),
+      signal: AbortSignal.timeout(12000),
+    });
+    captureGithubRateLimit(res.headers);
+    if (res.status === 304 || !res.ok) return 0;
+    const etag = res.headers.get('etag');
+    if (etag) githubEtags.set(`prs:${repo}`, etag);
+    const list = await res.json();
+    if (!Array.isArray(list)) return 0;
+    let count = 0;
+    for (const pr of list.slice(0, 4)) {
+      const ok = await triagePullRequest(repo, pr);
+      if (ok) count++;
+    }
+    return count;
+  } catch (_) {
+    return 0;
+  }
+}
+
+async function pollAllPullRequests() {
+  if (!runtime.prTriageEnabled) return;
+  for (const repo of runtime.githubRepos) {
+    await pollPullRequestsForRepo(repo).catch(() => {});
+  }
+}
+
+async function syncGithubDiscussionToDiscord(repo, discussion) {
+  if (!db || !runtime.discussionsSyncEnabled || !discussion || !discussion.node_id) return null;
+  const nodeId = String(discussion.node_id);
+  const existing = db.prepare('SELECT * FROM discussion_links WHERE discussion_node_id = ?').get(nodeId);
+  if (existing) return existing;
+
+  for (const guild of client.guilds.cache.values()) {
+    const forumId = runtime.discussionsForumByGuild[guild.id];
+    if (!forumId) continue;
+    const forum = guild.channels.cache.get(forumId) || (await guild.channels.fetch(forumId).catch(() => null));
+    if (!forum || (forum.type !== ChannelType.GuildForum && forum.type !== ChannelType.GuildMedia)) continue;
+
+    const title = truncate(`[GH #${discussion.number}] ${discussion.title || 'Discussion'}`, 98);
+    const body = truncate(scrubSensitiveAndPrivateText(String(discussion.body || '(no description)'), { stripNonGithubUrls: false }), 1600);
+    const author = discussion.user?.login || discussion.author?.login || 'github';
+    const url = String(discussion.html_url || discussion.url || '');
+
+    const created = await forum.threads
+      .create({
+        name: title,
+        message: {
+          content: `💬 **GitHub Discussion #${discussion.number}** by \`@${author}\` in \`${repo}\`\n${url ? `🔗 <${url}>\n\n` : '\n'}${body}\n-# Replies in this thread sync back to GitHub Discussions!`,
+          allowedMentions: { parse: [] },
+        },
+      })
+      .catch(() => null);
+    if (!created) continue;
+    botCreatedThreads.set(created.id, Date.now() + 60000);
+    db.prepare(
+      `INSERT OR REPLACE INTO discussion_links (discussion_node_id, guild_id, repo, number, title, thread_id, html_url, last_comment_id, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)`
+    ).run(nodeId, guild.id, repo, Number(discussion.number) || 0, String(discussion.title || '').slice(0, 200), created.id, url, Date.now());
+    addAuditLog(guild.id, 'commits', 'bot (discussions)', `${repo}#D${discussion.number}`, '', `Synced to <#${created.id}>`, 'GitHub Discussion mirrored to Discord Forum');
+    return { thread_id: created.id };
+  }
+  return null;
+}
+
+async function syncGithubDiscussionCommentToDiscord(repo, discussion, comment) {
+  if (!db || !runtime.discussionsSyncEnabled || !discussion?.node_id || !comment?.body) return false;
+  if (/<!--\s*devhelper-disc-sync:/i.test(String(comment.body))) return false;
+  let link = db.prepare('SELECT * FROM discussion_links WHERE discussion_node_id = ?').get(String(discussion.node_id));
+  if (!link) {
+    const created = await syncGithubDiscussionToDiscord(repo, discussion);
+    if (!created) return false;
+    link = db.prepare('SELECT * FROM discussion_links WHERE discussion_node_id = ?').get(String(discussion.node_id));
+  }
+  if (!link || String(link.last_comment_id) === String(comment.id || comment.node_id || '')) return false;
+  const thread = await client.channels.fetch(link.thread_id).catch(() => null);
+  if (!thread || !thread.isThread() || thread.locked) return false;
+  if (thread.archived) await thread.setArchived(false).catch(() => {});
+
+  const author = comment.user?.login || comment.author?.login || 'github';
+  const cleanBody = truncate(String(comment.body || '').replace(/<!--[\s\S]*?-->/g, '').trim(), 1600);
+  if (!cleanBody) return false;
+  await thread
+    .send({
+      content: `💬 **\`@${author}\` on GitHub Discussion #${link.number}:**\n${cleanBody}`,
+      flags: MessageFlags.SuppressNotifications,
+      allowedMentions: { parse: [] },
+    })
+    .catch(() => {});
+  db.prepare('UPDATE discussion_links SET last_comment_id = ?, updated_at_ms = ? WHERE discussion_node_id = ?').run(
+    String(comment.id || comment.node_id || ''),
+    Date.now(),
+    String(discussion.node_id)
+  );
+  return true;
+}
+
+async function pushDiscordReplyToGithubDiscussion(message) {
+  if (!db || !runtime.discussionsSyncEnabled || !runtime.githubToken || !message?.channel?.isThread()) return false;
+  const link = db.prepare('SELECT * FROM discussion_links WHERE thread_id = ?').get(String(message.channel.id));
+  if (!link) return false;
+  const clean = sanitizeForGithubIssue(String(message.cleanContent || '').trim()).slice(0, 2200);
+  if (!clean) return false;
+  const body = `> 💬 **Reply from Discord** by **${sanitizeForGithubIssue(message.member?.displayName || message.author.username)}**\n\n${clean}\n\n<!-- devhelper-disc-sync:${message.id} -->`;
+  try {
+    const res = await fetch('https://api.github.com/graphql', {
+      method: 'POST',
+      headers: { ...githubHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: 'mutation($id:ID!,$body:String!){addDiscussionComment(input:{discussionId:$id,body:$body}){comment{id}}}',
+        variables: { id: link.discussion_node_id, body },
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return false;
+    const json = await res.json();
+    const cid = json?.data?.addDiscussionComment?.comment?.id;
+    if (cid) {
+      db.prepare('UPDATE discussion_links SET last_comment_id = ?, updated_at_ms = ? WHERE discussion_node_id = ?').run(String(cid), Date.now(), link.discussion_node_id);
+      await message.react('📤').catch(() => {});
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function renderSolvedDirectoryHtml(searchQ = '') {
+  const safeProj = escapeHtmlBasic(PROJECT_NAME);
+  const safeBot = escapeHtmlBasic(BOT_NAME);
+  const guildId = runtime.publicBoardGuildId || (client.guilds.cache.size === 1 ? [...client.guilds.cache.keys()][0] : '');
+  const qLow = String(searchQ || '').trim().toLowerCase();
+
+  const solvedThreads = db && guildId
+    ? db
+        .prepare("SELECT thread_id, guild_id, forum_id, forum_name, title, summary_card, starter_text, applied_tags_json, fixed_at_ms, last_activity_ms FROM threads WHERE guild_id = ? AND is_excluded = 1 AND pinned = 0 AND forum_name NOT LIKE 'ticket:%' ORDER BY MAX(fixed_at_ms, last_activity_ms) DESC LIMIT 80")
+        .all(String(guildId))
+        .filter((r) => {
+          if (r.forum_id && isExcludedForumId(r.forum_id)) return false;
+          const tags = safeJsonParse(r.applied_tags_json, []);
+          if (!tags.some((t) => /^(fixed|resolved|solved|implemented)$/i.test(String(t)))) return false;
+          if (!qLow) return true;
+          return `${r.title} ${r.summary_card} ${r.starter_text}`.toLowerCase().includes(qLow);
+        })
+        .slice(0, 40)
+    : [];
+
+  const qfs = db && guildId
+    ? dbGetQuickFixes(guildId, true).filter((q) => !qLow || `${q.title} ${q.steps}`.toLowerCase().includes(qLow))
+    : [];
+
+  const qfCards = qfs
+    .map(
+      (q) =>
+        `<div class="item"><div class="it-title">🛠️ ${escapeHtmlBasic(scrubSensitiveAndPrivateText(q.title, { stripNonGithubUrls: true }))}</div><div class="muted" style="white-space:pre-wrap;margin-top:6px">${escapeHtmlBasic(scrubSensitiveAndPrivateText(q.steps, { stripNonGithubUrls: false }))}</div></div>`
+    )
+    .join('') || '<p class="muted">No matching Quick Fixes.</p>';
+
+  const threadCards = solvedThreads
+    .map((r) => {
+      const title = scrubSensitiveAndPrivateText(r.title, { stripNonGithubUrls: true });
+      const sum = scrubSensitiveAndPrivateText(r.summary_card || r.starter_text || '', { stripNonGithubUrls: true });
+      const tags = safeJsonParse(r.applied_tags_json, []);
+      return `<div class="item"><div class="it-title"><a href="/solved/${encodeURIComponent(r.thread_id)}">${escapeHtmlBasic(title)}</a></div><div class="muted" style="margin:4px 0">${escapeHtmlBasic(truncate(sum, 220))}</div><div class="it-meta">${tags.map((t) => `<span class="tag">${escapeHtmlBasic(t)}</span>`).join('')}</div></div>`;
+    })
+    .join('') || '<p class="muted">No matching solved threads found yet.</p>';
+
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>${safeProj} — Solved Issues & Quick Fixes</title>
+<meta name="description" content="Search verified solutions, quick fixes, and resolved bug threads for ${safeProj}."/>
+<style>body{margin:0;background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:20px}
+.wrap{max-width:1050px;margin:0 auto}.hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid #2b3240}
+a{color:#8cb4ff;text-decoration:none}a:hover{text-decoration:underline}
+.card{background:#161b22;border:1px solid #2b3240;border-radius:14px;padding:16px;margin-bottom:16px}
+.item{padding:11px 0;border-bottom:1px solid rgba(43,50,64,.6)}.item:last-child{border-bottom:none}
+.it-title{font-weight:600;font-size:14.5px}.it-meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.tag{font-size:11px;padding:2px 7px;border-radius:999px;background:#21262d;color:#7ee787}
+input{background:#0d1117;color:#e6edf3;border:1px solid #2b3240;border-radius:8px;padding:8px 12px;font-size:14px;min-width:240px}
+button{background:#5865f2;color:#fff;border:none;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer}.muted{color:#8b949e;font-size:13px}</style></head>
+<body><div class="wrap">
+<div class="hdr"><div><h1 style="margin:0;font-size:22px">✅ ${safeProj} — Solved Threads &amp; Fixes</h1><div class="muted" style="margin-top:4px">Searchable community knowledge base • <a href="/board">← Known Issues &amp; Roadmap</a> • Powered by ${safeBot}</div></div>
+<form method="GET" action="/solved"><input name="q" value="${escapeHtmlBasic(searchQ)}" placeholder="Search error, bug, or fix..."/> <button type="submit">Search</button></form></div>
+<div class="card"><h2 style="margin:0 0 10px;font-size:16px">🛠️ Verified Quick Fixes (${qfs.length})</h2>${qfCards}</div>
+<div class="card"><h2 style="margin:0 0 10px;font-size:16px">✅ Resolved Community Threads (${solvedThreads.length})</h2>${threadCards}</div>
+</div></body></html>`;
+}
+
+function renderSolvedThreadHtml(threadId) {
+  const guildId = runtime.publicBoardGuildId || (client.guilds.cache.size === 1 ? [...client.guilds.cache.keys()][0] : '');
+  if (!db || !guildId || !/^\d{15,22}$/.test(String(threadId || ''))) return null;
+  const row = db
+    .prepare("SELECT * FROM threads WHERE thread_id = ? AND guild_id = ? AND is_excluded = 1 AND pinned = 0 AND forum_name NOT LIKE 'ticket:%'")
+    .get(String(threadId), String(guildId));
+  if (!row || (row.forum_id && isExcludedForumId(row.forum_id))) return null;
+  const tags = safeJsonParse(row.applied_tags_json, []);
+  if (!tags.some((t) => /^(fixed|resolved|solved|implemented)$/i.test(String(t)))) return null;
+
+  const title = scrubSensitiveAndPrivateText(row.title, { stripNonGithubUrls: true });
+  const problem = scrubSensitiveAndPrivateText(row.starter_text || row.title, { stripNonGithubUrls: true }).slice(0, 1500);
+  const solution = scrubSensitiveAndPrivateText(row.summary_card || row.dev_status_note || 'Marked as fixed/resolved by the project team.', { stripNonGithubUrls: true }).slice(0, 1500);
+  const safeProj = escapeHtmlBasic(PROJECT_NAME);
+  const jsonLd = JSON.stringify({
+    '@context': 'https://schema.org',
+    '@type': 'QAPage',
+    mainEntity: {
+      '@type': 'Question',
+      name: title,
+      text: problem,
+      answerCount: 1,
+      acceptedAnswer: {
+        '@type': 'Answer',
+        text: solution,
+      },
+    },
+  }).replace(/</g, '\\u003c');
+
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>${escapeHtmlBasic(title)} — Solved | ${safeProj}</title>
+<meta name="description" content="${escapeHtmlBasic(truncate(solution, 155))}"/>
+<meta property="og:title" content="${escapeHtmlBasic(title)} — ${safeProj}"/>
+<meta property="og:description" content="${escapeHtmlBasic(truncate(solution, 180))}"/>
+<script type="application/ld+json">${jsonLd}</script>
+<style>body{margin:0;background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px}
+.wrap{max-width:860px;margin:0 auto}.card{background:#161b22;border:1px solid #2b3240;border-radius:14px;padding:20px;margin-bottom:16px}
+.tag{font-size:11.5px;padding:3px 8px;border-radius:999px;background:rgba(63,185,80,.18);color:#7ee787;margin-right:6px}
+a{color:#8cb4ff;text-decoration:none}a:hover{text-decoration:underline}.muted{color:#8b949e;font-size:13px}</style></head>
+<body><div class="wrap">
+<div class="muted" style="margin-bottom:12px"><a href="/solved">← All Solved Threads</a> • <a href="/board">Known Issues &amp; Roadmap</a></div>
+<div class="card">
+  <div style="margin-bottom:8px">${tags.map((t) => `<span class="tag">${escapeHtmlBasic(t)}</span>`).join('')}</div>
+  <h1 style="margin:0 0 12px;font-size:22px">${escapeHtmlBasic(title)}</h1>
+  <h2 style="font-size:14px;color:#8b949e;text-transform:uppercase;margin:16px 0 6px">Reported Issue</h2>
+  <p style="white-space:pre-wrap;line-height:1.6">${escapeHtmlBasic(problem)}</p>
+  <h2 style="font-size:14px;color:#7ee787;text-transform:uppercase;margin:20px 0 6px">Resolution / Summary</h2>
+  <p style="white-space:pre-wrap;line-height:1.6">${escapeHtmlBasic(solution)}</p>
+</div>
+</div></body></html>`;
+}
+
+function readRawRequestBody(req, maxBytes = 512 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', (err) => reject(err));
+  });
+}
+
+function recordWebhookEvent(eventId, source, eventType, guildId, summary) {
+  if (!db || !eventId) return true;
+  try {
+    const exists = db.prepare('SELECT 1 FROM webhook_events WHERE event_id = ?').get(String(eventId));
+    if (exists) return false;
+    db.prepare(
+      'INSERT INTO webhook_events (event_id, source, event_type, guild_id, summary, received_at_ms) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(String(eventId).slice(0, 120), String(source), String(eventType).slice(0, 64), String(guildId || ''), truncate(summary, 300), Date.now());
+    return true;
+  } catch (_) {
+    return true;
+  }
+}
+
+async function handleGithubWebhookRequest(req, res) {
+  if (req.method !== 'POST') return sendDashboardJson(res, 405, { ok: false, error: 'POST required' });
+  if (!runtime.githubWebhookSecret) {
+    return sendDashboardJson(res, 503, { ok: false, error: 'GitHub webhook secret not configured (set in Dashboard -> Integrations or GITHUB_WEBHOOK_SECRET)' });
+  }
+  let rawBody = '';
+  try {
+    rawBody = await readRawRequestBody(req, 1024 * 1024);
+  } catch (e) {
+    return sendDashboardJson(res, 413, { ok: false, error: e.message });
+  }
+
+  const sigHeader = String(req.headers['x-hub-signature-256'] || '').trim();
+  const expected = 'sha256=' + crypto.createHmac('sha256', runtime.githubWebhookSecret).update(rawBody).digest('hex');
+  const a = Buffer.from(sigHeader);
+  const b = Buffer.from(expected);
+  if (!sigHeader || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return sendDashboardJson(res, 401, { ok: false, error: 'Invalid X-Hub-Signature-256' });
+  }
+
+  const eventName = String(req.headers['x-github-event'] || 'unknown').toLowerCase();
+  const deliveryId = String(req.headers['x-github-delivery'] || crypto.randomBytes(8).toString('hex'));
+  let payload = {};
+  try { payload = JSON.parse(rawBody || '{}'); } catch (_) { return sendDashboardJson(res, 400, { ok: false, error: 'Invalid JSON' }); }
+
+  const repo = String(payload?.repository?.full_name || '');
+  const isNew = recordWebhookEvent(`gh:${deliveryId}`, 'github', eventName, '', `${repo} (${payload.action || eventName})`);
+  if (!isNew) return sendDashboardJson(res, 200, { ok: true, deduped: true });
+
+  sendDashboardJson(res, 200, { ok: true, event: eventName, repo });
+
+  (async () => {
+    try {
+      const tracked = repo && runtime.githubRepos.some((r) => r.toLowerCase() === repo.toLowerCase());
+      if (eventName === 'ping') {
+        log(`[GH WEBHOOK PING] Verified webhook from ${repo || 'GitHub'}`);
+      } else if (eventName === 'push' && tracked) {
+        githubEtags.delete(`commits:${repo}`);
+        await pollAllCommits(false);
+      } else if ((eventName === 'issues' || eventName === 'issue_comment') && tracked) {
+        githubEtags.delete(`issues_open:${repo}`);
+        githubEtags.delete(`issues_closed:${repo}`);
+        await pollIssuesForRepo(repo, false);
+      } else if (eventName === 'release' && tracked) {
+        githubEtags.delete(`releases:${repo}`);
+        await pollReleasesForRepo(repo);
+      } else if (eventName === 'pull_request' && tracked && ['opened', 'reopened', 'synchronize', 'ready_for_review'].includes(String(payload.action || ''))) {
+        await triagePullRequest(repo, payload.pull_request);
+      } else if (eventName === 'discussion' && tracked && payload.action === 'created') {
+        await syncGithubDiscussionToDiscord(repo, payload.discussion);
+      } else if (eventName === 'discussion_comment' && tracked && payload.action === 'created') {
+        await syncGithubDiscussionCommentToDiscord(repo, payload.discussion, payload.comment);
+      }
+    } catch (e) {
+      recordError(`github webhook ${eventName}`, e);
+    }
+  })();
+}
+
+async function handleGenericInboundWebhookRequest(req, res) {
+  if (req.method !== 'POST') return sendDashboardJson(res, 405, { ok: false, error: 'POST required' });
+  if (!runtime.inboundWebhookSecret) {
+    return sendDashboardJson(res, 503, { ok: false, error: 'Inbound webhook secret not configured (set in Dashboard -> Integrations or INBOUND_WEBHOOK_SECRET)' });
+  }
+  let rawBody = '';
+  try { rawBody = await readRawRequestBody(req, 256 * 1024); } catch (e) { return sendDashboardJson(res, 413, { ok: false, error: e.message }); }
+
+  const headerSec = String(req.headers['x-webhook-secret'] || '').trim();
+  const sigHeader = String(req.headers['x-hub-signature-256'] || '').trim();
+  let authOk = false;
+  if (headerSec && headerSec.length === runtime.inboundWebhookSecret.length && crypto.timingSafeEqual(Buffer.from(headerSec), Buffer.from(runtime.inboundWebhookSecret))) {
+    authOk = true;
+  } else if (sigHeader) {
+    const exp = 'sha256=' + crypto.createHmac('sha256', runtime.inboundWebhookSecret).update(rawBody).digest('hex');
+    if (sigHeader.length === exp.length && crypto.timingSafeEqual(Buffer.from(sigHeader), Buffer.from(exp))) authOk = true;
+  }
+  if (!authOk) return sendDashboardJson(res, 401, { ok: false, error: 'Unauthorized webhook request' });
+
+  let payload = {};
+  try { payload = JSON.parse(rawBody || '{}'); } catch (_) { return sendDashboardJson(res, 400, { ok: false, error: 'Invalid JSON' }); }
+
+  const evId = String(payload.id || crypto.randomBytes(8).toString('hex'));
+  const source = String(payload.source || 'inbound').slice(0, 40);
+  const evType = String(payload.event || payload.type || 'webhook').slice(0, 60);
+  const guildId = String(payload.guild_id || (client.guilds.cache.size === 1 ? [...client.guilds.cache.keys()][0] : ''));
+  const summary = scrubSensitiveAndPrivateText(String(payload.message || payload.summary || evType), { stripNonGithubUrls: true });
+
+  const isNew = recordWebhookEvent(`in:${evId}`, source, evType, guildId, summary);
+  if (!isNew) return sendDashboardJson(res, 200, { ok: true, deduped: true });
+  addAuditLog(guildId || null, 'team', `${source} (webhook)`, evType, '', truncate(summary, 240), `ID ${evId}`);
+  const guild = guildId ? client.guilds.cache.get(guildId) : null;
+  if (guild && runtime.inboundWebhookRelayEnabled) {
+    const emb = new EmbedBuilder().setColor(0x5865f2).setTitle(`🔌 Inbound Webhook: ${truncate(evType, 90)}`).setDescription(truncate(summary, 900)).setFooter({ text: `Source: ${source}` }).setTimestamp();
+    sendToStaffLogChannel(guild, '', [emb]).catch(() => {});
+  }
+  return sendDashboardJson(res, 200, { ok: true, id: evId });
+}
+
+const MCP_SERVER_TOOLS = [
+  { name: 'search_open_bugs', description: 'Search open Discord bug & suggestion threads tracked by DevHelper.', inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number' } } } },
+  { name: 'get_thread_details', description: 'Get summary, tags, votes, and suspected files for a specific Discord thread ID.', inputSchema: { type: 'object', properties: { thread_id: { type: 'string' } }, required: ['thread_id'] } },
+  { name: 'list_quick_fixes', description: 'List enabled Quick Fixes saved in DevHelper.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'search_faqs', description: 'List or filter saved Auto-FAQs.', inputSchema: { type: 'object', properties: { query: { type: 'string' } } } },
+  { name: 'get_recent_commits', description: 'Fetch recent GitHub commits indexed by DevHelper.', inputSchema: { type: 'object', properties: { limit: { type: 'number' } } } },
+  { name: 'get_coverage_gaps', description: 'List unanswered community questions clustered by Coverage-Gap Analytics.', inputSchema: { type: 'object', properties: { limit: { type: 'number' } } } },
+  { name: 'search_external_docs', description: 'Search ingested external documentation excerpts.', inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+];
+
+async function handleMcpServerRequest(req, res) {
+  if (req.method !== 'POST') return sendDashboardJson(res, 405, { jsonrpc: '2.0', error: { code: -32600, message: 'POST required' }, id: null });
+  if (!runtime.mcpApiKey) {
+    return sendDashboardJson(res, 503, { jsonrpc: '2.0', error: { code: -32001, message: 'MCP server disabled — configure MCP API Key in Dashboard -> Integrations or MCP_API_KEY env' }, id: null });
+  }
+  const auth = String(req.headers.authorization || '');
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const a = Buffer.from(bearer);
+  const b = Buffer.from(runtime.mcpApiKey);
+  if (!bearer || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return sendDashboardJson(res, 401, { jsonrpc: '2.0', error: { code: -32002, message: 'Invalid Bearer token' }, id: null });
+  }
+
+  let body;
+  try { body = await readJsonRequestBody(req, 128 * 1024); } catch (e) { return sendDashboardJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: e.message }, id: null }); }
+  const id = body.id ?? null;
+  const method = String(body.method || '');
+  const params = body.params || {};
+  const guildId = String(req.headers['x-guild-id'] || runtime.publicBoardGuildId || [...client.guilds.cache.keys()][0] || '');
+
+  if (method === 'initialize') {
+    return sendDashboardJson(res, 200, {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: `${BOT_NAME.toLowerCase()}-mcp`, version: BOT_VERSION },
+      },
+    });
+  }
+  if (method === 'notifications/initialized') {
+    return sendDashboardJson(res, 200, { jsonrpc: '2.0', id, result: {} });
+  }
+  if (method === 'tools/list') {
+    return sendDashboardJson(res, 200, { jsonrpc: '2.0', id, result: { tools: MCP_SERVER_TOOLS } });
+  }
+  if (method === 'tools/call') {
+    const toolName = String(params.name || '');
+    const args = params.arguments || {};
+    let out = null;
+    if (toolName === 'search_open_bugs') {
+      const lim = Math.max(1, Math.min(25, Number(args.limit) || 10));
+      const rows = args.query ? dbSearchOpenThreads(guildId, String(args.query), null, lim) : dbGetOpenThreads(guildId, lim);
+      out = rows.map((r) => ({ thread_id: r.thread_id, title: r.title, forum: r.forum_name, tags: r.applied_tags, votes: getBugVoteCount(r.thread_id), github_issue: r.duplicate_github_issue || null, summary: truncate(r.summary_card || r.starter_text, 240) }));
+    } else if (toolName === 'get_thread_details') {
+      const row = dbGetThread(String(args.thread_id || ''));
+      out = row ? { thread_id: row.thread_id, title: row.title, tags: row.applied_tags, votes: getBugVoteCount(row.thread_id), suspected_files: row.suspected_files, summary: row.summary_card, starter: truncate(row.starter_text, 800), github_issue: row.duplicate_github_issue || null } : { error: 'Thread not found' };
+    } else if (toolName === 'list_quick_fixes') {
+      out = dbGetQuickFixes(guildId, true).map((q) => ({ id: q.id, title: q.title, steps: q.steps, uses: q.uses_count }));
+    } else if (toolName === 'search_faqs') {
+      const qLow = String(args.query || '').toLowerCase();
+      out = dbGetFaqs(guildId, true).filter((f) => !qLow || `${f.title} ${f.answer}`.toLowerCase().includes(qLow)).map((f) => ({ id: f.id, title: f.title, answer: f.answer, uses: f.uses_count }));
+    } else if (toolName === 'get_recent_commits') {
+      out = dbGetRecentCommits(Math.max(1, Math.min(25, Number(args.limit) || 10))).map((c) => ({ sha: c.sha.slice(0, 7), repo: c.repo, author: c.author_login || c.author_name, date: c.committed_at, message: truncate(c.message, 180), files: c.files.slice(0, 10) }));
+    } else if (toolName === 'get_coverage_gaps') {
+      out = dbGetCoverageGaps(guildId, Math.max(1, Math.min(25, Number(args.limit) || 15)), true);
+    } else if (toolName === 'search_external_docs') {
+      out = searchExternalDocsForText(guildId, String(args.query || ''), 4, 2400);
+    } else {
+      return sendDashboardJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${toolName}` } });
+    }
+    return sendDashboardJson(res, 200, {
+      jsonrpc: '2.0',
+      id,
+      result: { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] },
+    });
+  }
+
+  return sendDashboardJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method: ${method}` } });
 }
 
 function renderPublicBoardHtml() {
@@ -16720,7 +18506,7 @@ function renderPublicBoardHtml() {
     : [];
   const recentFixed = db && boardGuildId
     ? db
-        .prepare("SELECT guild_id, forum_id, forum_name, title, applied_tags_json, fixed_at_ms, last_activity_ms FROM threads WHERE guild_id = ? AND is_excluded = 1 AND pinned = 0 AND forum_name NOT LIKE 'ticket:%' ORDER BY MAX(fixed_at_ms, last_activity_ms) DESC LIMIT 30")
+        .prepare("SELECT thread_id, guild_id, forum_id, forum_name, title, applied_tags_json, fixed_at_ms, last_activity_ms FROM threads WHERE guild_id = ? AND is_excluded = 1 AND pinned = 0 AND forum_name NOT LIKE 'ticket:%' ORDER BY MAX(fixed_at_ms, last_activity_ms) DESC LIMIT 30")
         .all(String(boardGuildId))
         .filter((r) => isBoardRowPublicSafe(r) && safeJsonParse(r.applied_tags_json, []).some((t) => /^(fixed|resolved|solved|implemented)$/i.test(String(t))))
         .slice(0, 20)
@@ -16733,7 +18519,7 @@ function renderPublicBoardHtml() {
       ? arr
           .map(
             (x) =>
-              `<div class="item"><div class="it-title">${escapeHtmlBasic(x.title)}</div><div class="it-meta">${(x.tags || []).map((t) => `<span class="tag">${escapeHtmlBasic(t)}</span>`).join('')}${x.votes ? `<span class="vote">▲ ${x.votes}</span>` : ''}</div></div>`
+              `<div class="item"><div class="it-title">${x.href ? `<a href="${escapeHtmlBasic(x.href)}" style="color:#8cb4ff;text-decoration:none">${escapeHtmlBasic(x.title)}</a>` : escapeHtmlBasic(x.title)}</div><div class="it-meta">${(x.tags || []).map((t) => `<span class="tag">${escapeHtmlBasic(t)}</span>`).join('')}${x.votes ? `<span class="vote">▲ ${x.votes}</span>` : ''}</div></div>`
           )
           .join('')
       : `<p class="muted">${emptyMsg}</p>`;
@@ -16756,7 +18542,7 @@ function renderPublicBoardHtml() {
 <div class="grid">
   <div class="card"><h2>🐛 Known Open Bugs (${openBugs.length})</h2>${renderList(openBugs, 'No open bugs tracked right now!')}</div>
   <div class="card"><h2>💡 Suggestions &amp; Planned (${openSugs.length})</h2>${renderList(openSugs, 'No open suggestions yet.')}</div>
-  <div class="card"><h2>✅ Recently Fixed / Implemented (${recentFixed.length})</h2>${renderList(recentFixed.map((r) => ({ title: r.title, tags: safeJsonParse(r.applied_tags_json, []), votes: 0 })), 'No recent fixes recorded yet.')}</div>
+  <div class="card"><h2>✅ Recently Fixed / Implemented (${recentFixed.length}) <a href="/solved" style="font-size:12px;color:#8cb4ff;font-weight:500">Search All Solved ↗</a></h2>${renderList(recentFixed.map((r) => ({ title: r.title, href: `/solved/${encodeURIComponent(r.thread_id)}`, tags: safeJsonParse(r.applied_tags_json, []), votes: 0 })), 'No recent fixes recorded yet.')}</div>
 </div></div></body></html>`;
 }
 
@@ -16773,6 +18559,43 @@ const server = http.createServer((req, res) => {
       return sendDashboardHtml(res, 404, '<!DOCTYPE html><html><body style="background:#0d1117;color:#e6edf3;font-family:sans-serif;padding:40px;text-align:center"><h2>Public Roadmap Board is Disabled</h2><p style="color:#8b949e">An admin can enable it in the Web Dashboard under Toggles &amp; Settings.</p></body></html>');
     }
     return sendDashboardHtml(res, 200, renderPublicBoardHtml());
+  }
+
+  if (parsedUrl.pathname === '/solved' || parsedUrl.pathname === '/solved/' || parsedUrl.pathname.startsWith('/solved/')) {
+    if (!runtime.publicBoardEnabled) {
+      return sendDashboardHtml(res, 404, '<!DOCTYPE html><html><body style="background:#0d1117;color:#e6edf3;font-family:sans-serif;padding:40px;text-align:center"><h2>Public Solved Threads Archive is Disabled</h2><p style="color:#8b949e">Enable Public Roadmap &amp; Solved Archive in the Web Dashboard.</p></body></html>');
+    }
+    if (parsedUrl.pathname === '/solved' || parsedUrl.pathname === '/solved/') {
+      return sendDashboardHtml(res, 200, renderSolvedDirectoryHtml(parsedUrl.searchParams.get('q') || ''));
+    }
+    const tid = parsedUrl.pathname.slice('/solved/'.length).replace(/\/+$/, '').trim();
+    const html = renderSolvedThreadHtml(tid);
+    if (!html) return sendDashboardHtml(res, 404, '<!DOCTYPE html><html><body style="background:#0d1117;color:#e6edf3;font-family:sans-serif;padding:40px"><h2>Solved thread not found</h2><a href="/solved" style="color:#8cb4ff">← Back to Solved Archive</a></body></html>');
+    return sendDashboardHtml(res, 200, html);
+  }
+
+  if (parsedUrl.pathname === '/hooks/github') {
+    handleGithubWebhookRequest(req, res).catch((e) => {
+      recordError('github webhook HTTP', e);
+      if (!res.headersSent) sendDashboardJson(res, 500, { ok: false, error: 'Webhook error' });
+    });
+    return;
+  }
+
+  if (parsedUrl.pathname === '/hooks/inbound') {
+    handleGenericInboundWebhookRequest(req, res).catch((e) => {
+      recordError('inbound webhook HTTP', e);
+      if (!res.headersSent) sendDashboardJson(res, 500, { ok: false, error: 'Webhook error' });
+    });
+    return;
+  }
+
+  if (parsedUrl.pathname === '/mcp') {
+    handleMcpServerRequest(req, res).catch((e) => {
+      recordError('mcp server HTTP', e);
+      if (!res.headersSent) sendDashboardJson(res, 500, { jsonrpc: '2.0', error: { code: -32603, message: 'Internal MCP error' }, id: null });
+    });
+    return;
   }
 
   if (parsedUrl.pathname.startsWith('/dashboard') || parsedUrl.pathname.startsWith('/api/dashboard/')) {
@@ -16912,7 +18735,7 @@ const commandData = [
         .addStringOption((o) =>
           o
             .setName('base_url')
-            .setDescription('e.g. http://node1.wispbyte.com:25565 or https://bot.yourdomain.com')
+            .setDescription('e.g. http://your-server-ip:3000 or https://bot.yourdomain.com')
             .setRequired(false)
         )
     )
@@ -18374,7 +20197,7 @@ const commandData = [
 
   new SlashCommandBuilder()
     .setName('selfedit')
-    .setDescription('Owner-only: edit bot index.js on GitHub with syntax check, diff preview & Wispbyte auto-deploy')
+    .setDescription('Owner-only: edit bot index.js on GitHub with syntax check, diff preview & Git auto-deploy')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addSubcommand((sub) =>
       sub
@@ -18407,7 +20230,7 @@ const commandData = [
     .addSubcommand((sub) =>
       sub
         .setName('rollback')
-        .setDescription('Revert index.js on GitHub to a previous commit (triggers Wispbyte auto-restart)')
+        .setDescription('Revert index.js on GitHub to a previous commit (triggers Git auto-deploy)')
         .addStringOption((o) =>
           o
             .setName('commit_sha')
@@ -18867,6 +20690,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await handleAiQuickFixApprovalButton(interaction);
         } else if (cid.startsWith('cfl_approve:') || cid.startsWith('cfl_edit:') || cid.startsWith('cfl_reject:')) {
           await handleChatFixLearnButton(interaction);
+        } else if (cid.startsWith('fb_vote:')) {
+          await handleFeedbackVoteButton(interaction);
+        } else if (cid.startsWith('tkb_faq:') || cid.startsWith('tkb_qf:') || cid.startsWith('tkb_ignore:')) {
+          await handleTicketKbButton(interaction);
         } else if (cid.startsWith('cfix_yes:') || cid.startsWith('cfix_no:') || cid.startsWith('cfix_dismiss:') || cid.startsWith('cfix_lib_skip:')) {
           await handleCommunityFixButton(interaction);
         } else if (cid.startsWith('nl_act:')) {
@@ -19246,6 +21073,12 @@ client.on(Events.MessageCreate, async (message) => {
             scheduleSummaryAutoRefresh(message.channel, { forcePass: Boolean(message.attachments && message.attachments.size > 0) });
           }
         }
+
+        if (runtime.discussionsSyncEnabled && runtime.githubToken && !isStarterMessage && !mentionsBot) {
+          pushDiscordReplyToGithubDiscussion(message).catch((e) =>
+            console.warn(new Date().toISOString(), `[DISC SYNC PUSH WARN] ${e.message}`)
+          );
+        }
       }
     } else if (isTicketBugChannel(message.channel)) {
       indexTicketBugChannel(message.channel, false).catch(() => {});
@@ -19581,7 +21414,7 @@ async function handleDashboardCommand(interaction) {
         content:
           `🌐 **Current Web Dashboard URL:** ${runtime.dashboardBaseUrl ? `\`${runtime.dashboardBaseUrl}/dashboard\`` : '*(not set yet)*'}\n` +
           `• Listening on container port: \`${PORT}\`\n` +
-          `• Set it live with \`/dashboard url base_url:http://YOUR_WISPBYTE_HOST:PORT\` (or set \`DASHBOARD_URL\` in your host Environment tab).`,
+          `• Set it live with \`/dashboard url base_url:https://bot.yourdomain.com\` (or set \`DASHBOARD_URL\` in your host Environment tab).`,
         flags: MessageFlags.Ephemeral,
       });
     }
@@ -19598,7 +21431,7 @@ async function handleDashboardCommand(interaction) {
       validated = `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`;
     } catch (e) {
       return interaction.reply({
-        content: `⚠️ Invalid URL: \`${e.message}\`. Example: \`http://node1.wispbyte.com:25565\` or \`https://bot.example.com\`.`,
+        content: `⚠️ Invalid URL: \`${e.message}\`. Example: \`http://your-server-ip:3000\` or \`https://bot.example.com\`.`,
         flags: MessageFlags.Ephemeral,
       });
     }
@@ -19676,7 +21509,7 @@ async function handleDashboardCommand(interaction) {
       `🌐 **Web Dashboard is Running on Port \`${PORT}\`!**\n` +
       `Set your public server address once so I can give you a 1-tap button:\n` +
       `\`/dashboard url base_url:http://YOUR_SERVER_ADDRESS:${PORT}\`\n` +
-      `*(On Wispbyte: check **Console → Server Info → Address** and make sure \`PORT\` matches that port number.)*\n\n` +
+      `*(Make sure your host's exposed port matches your \`PORT\` environment variable.)*\n\n` +
       `**Or append this single-use login path directly to your server address (valid 15m):**\n` +
       `\`${loginPath}\``,
     flags: MessageFlags.Ephemeral,
@@ -20068,7 +21901,7 @@ const HELP_COMMANDS = {
     category: 'admin',
     perm: 'Bot Owner Only (BOT_OWNER_ID + Admin)',
     usage: '/selfedit edit|apply|rollback|history|setup|status',
-    summary: 'Safely edits this bot\'s own `index.js` on GitHub with `vm.Script` JS syntax validation, downloadable `.diff` preview for double-checking, 1-tap Push (triggers Wispbyte auto-deploy), and 1-tap Rollback.',
+    summary: 'Safely edits this bot\'s own `index.js` on GitHub with `vm.Script` JS syntax validation, downloadable `.diff` preview for double-checking, 1-tap Push (for Git auto-deploy hosts), and 1-tap Rollback.',
     options: [
       '`edit [request] [target_hint] [private]` — AI-assisted edit (leave `request` blank for a large multi-line popup modal).',
       '`apply` — Direct exact Find & Replace modal (0 AI tokens, syntax-checked + diff preview).',
@@ -20193,7 +22026,7 @@ function buildHelpCategoryEmbed(category) {
       .setDescription(
         [
           '• **`/forums exclude|include|set|unset|list`** *(Admin / Staff)* — Exclude/include any forum, channel, or category by picker or ID, and assign each forum its app/repo, type, importance (`Critical`–`Low`) & notes live.',
-          '• **`/selfedit edit|apply|rollback|history|setup|status`** *(Owner Only)* — Edit this bot\'s `index.js` on GitHub with `vm.Script` syntax check, downloadable `.diff` preview, 1-tap Wispbyte push-deploy & instant rollback.',
+          '• **`/selfedit edit|apply|rollback|history|setup|status`** *(Owner Only)* — Edit this bot\'s `index.js` on GitHub with `vm.Script` syntax check, downloadable `.diff` preview, 1-tap Git push-deploy & instant rollback.',
           '• **`/config ...`** *(Admin / Staff)* — Manage encrypted API keys (`key-add/list/remove/test`), custom AI providers (`provider-add/list/remove`), model lists (`models`), GitHub repos (`repo`), forum tags (`tags`, `setup-tags`), channels (`confirm-channel`, `alert-channel`), DeepWiki, intake turns & all live toggles (`settings`).',
           '• **`/backup [include_salt] [post_to_log]`** *(Admin)* — Creates a verified, WAL-safe SQLite snapshot (`VACUUM INTO` + `integrity_check`) plus `.bot-secret.salt` & `skills.md`.',
           '• **`/quota [refresh]`** *(Staff)* — Live remaining requests, tokens, cooldowns & GitHub API budget.',
@@ -21818,7 +23651,7 @@ async function handleSelfEditCommand(interaction) {
         `**Owner Lock:** ${ownerStatus}\n` +
           `**Bot Token:** ${runtime.botGithubToken ? `🟢 Set (\`${runtime.keysResolved.bot_github?.masked || '••••'}\` via \`${runtime.keysResolved.bot_github?.source || 'config'}\`)` : '🔴 Missing'}\n` +
           `**GitHub Repo:**\n${remoteLine}\n\n` +
-          `-# Push-deploy flow: \`/selfedit edit\` → inspect & share \`.diff\` → click **🚀 Push to GitHub** → Wispbyte auto-restarts!`
+          `-# Push-deploy flow: \`/selfedit edit\` → inspect \`.diff\` → click **🚀 Push to GitHub** → your host pulls & restarts!`
       )
       .setTimestamp();
     return interaction.editReply({ embeds: [embed] });
@@ -21951,7 +23784,7 @@ async function handleSelfEditCommand(interaction) {
       totalRemoved: 0,
       summary: `Revert \`${live.filePath}\` back to commit \`${oldFile.commitSha.slice(0, 7)}\` (*${truncate(oldFile.commitTitle, 90)}*).`,
       commitMessage: `revert: restore ${live.filePath} to ${oldFile.commitSha.slice(0, 7)}`,
-      riskNotes: 'Wispbyte will automatically pull & restart once pushed.',
+      riskNotes: 'If your host uses Git auto-deploy, it will pull & restart once pushed.',
       requestText: `rollback to ${oldFile.commitSha}`,
       provider: 'github-rollback',
       isRollback: true,
@@ -22046,7 +23879,7 @@ async function handleSelfEditModalSubmit(interaction) {
       `✅ **Self-Edit Setup Saved!**\n` +
         `• **Owner Lock:** ${runtime.botOwnerIds.map((id) => `<@${id}>`).join(', ')}\n` +
         `• ${verifyMsg}\n` +
-        `-# Security tip: Also add \`BOT_OWNER_ID=${interaction.user.id}\` to your Wispbyte \`.env\` so owner lock is immutable.`
+        `-# Security tip: Also add \`BOT_OWNER_ID=${interaction.user.id}\` to your host \`.env\` so the owner lock is immutable.`
     );
   }
 
@@ -22194,13 +24027,13 @@ async function handleSelfEditButton(interaction) {
           name: '🚀 Deployment',
           value:
             `**Commit:** [\`${pushed.newCommitSha.slice(0, 7)}\`](${pushed.commitUrl}) *(previous: \`${pushed.parentCommitSha.slice(0, 7)}\`)*\n` +
-            `Wispbyte push-deploy will pull & restart the bot automatically in a few seconds!\n` +
+            `Your Git auto-deploy host (if configured) will pull & restart the bot automatically!\n` +
             `-# Need to undo? Run \`/selfedit rollback commit_sha:${pushed.parentCommitSha.slice(0, 7)}\``,
         })
         .setFooter({ text: `✅ Pushed by ${interaction.user.tag} • Attached .diff kept above for double-checking` });
 
       await interaction.editReply({
-        content: `🚀 **Committed to \`${staged.repo}@${staged.branch}\`!** Wispbyte will auto-restart shortly — the \`.diff\` file is still attached above if you want to send it to Gemini for a double-check.`,
+        content: `🚀 **Committed to \`${staged.repo}@${staged.branch}\`!** Your host can now pull & restart — the \`.diff\` file stays attached above for reference.`,
         embeds: [doneEmbed],
         components: [],
       });
@@ -26243,7 +28076,7 @@ async function classifyThreadPostType(thread, tagInfo) {
         `Conversation:\n${transcript || starterText || '(empty)'}\n\n` +
         `Classify what this thread ACTUALLY is:\n` +
         `- "bug": genuine app defect, crash, playback failure, or broken feature.\n` +
-        `- "suggestion": feature request, cosmetic/UI preference (e.g. splash screen/logo appearance, versionCode tweak to stop Play Store updates), or enhancement.\n` +
+        `- "suggestion": feature request, cosmetic/UI preference (e.g. new theme, layout tweak, or workflow shortcut), or enhancement.\n` +
         `- "question": how-to or support question.\n` +
         `- "not_a_bug": expected Android OS/launcher behavior, or a dev/owner replied saying it's not a bug / not app code.\n` +
         `Return ONLY valid JSON: {"post_type": "bug"|"suggestion"|"question"|"not_a_bug", "reason": "short 1-sentence reason"}`;
@@ -28141,7 +29974,7 @@ async function handleCreateIssueCommand(interaction) {
   }
   if (!runtime.githubToken) {
     return interaction.reply({
-      content: '⚠️ `GITHUB_TOKEN` is not configured. Add a GitHub token with **Issues: Read & Write** permission via `/config key-add` (or Wispbyte Environment tab) first.',
+      content: '⚠️ `GITHUB_TOKEN` is not configured. Add a GitHub token with **Issues: Read & Write** permission via `/config key-add` (or your host Environment tab) first.',
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -29275,6 +31108,8 @@ function isNonQaBotWidgetMessage(botMsg) {
         cid.startsWith('qf_') ||
         cid.startsWith('cfix_') ||
         cid.startsWith('cfl_') ||
+        cid.startsWith('fb_vote:') ||
+        cid.startsWith('tkb_') ||
         cid.startsWith('nl_act:') ||
         cid.startsWith('gh_issue:') ||
         cid.startsWith('gh_sync:')
@@ -30724,6 +32559,10 @@ ${refText}`;
       }
 
       const teamCommitsBlock = buildCommitsAndTeamContext(message.guildId, question);
+      const mentionExtDocs = searchExternalDocsForText(message.guildId, question, 2, 1400);
+      const mentionDocsBlock = mentionExtDocs.length
+        ? 'EXTERNAL DOCS EXCERPTS:\n' + mentionExtDocs.map((d) => `- ${d.title} (${d.url}):\n${truncate(d.excerpt, 600)}`).join('\n\n')
+        : '';
 
       let codeBlock = '';
       if (lane === 'code') {
@@ -30741,6 +32580,7 @@ ${refText}`;
         (deepSlice ? `DETAILED TRANSCRIPTS OF MATCHING OPEN THREADS:\n${deepSlice}\n\n` : '') +
         (dirSlice ? `${dirSlice}\n\n` : '') +
         (teamSlice ? `${teamSlice}\n\n` : '') +
+        (mentionDocsBlock ? `${mentionDocsBlock}\n\n` : '') +
         (codeSlice ? `RELEVANT SOURCE CODE (exact 1-based line numbers):\n${codeSlice}\n\n` : '') +
         'Answer directly and concisely in clean Discord Markdown.';
 
@@ -32097,6 +33937,8 @@ if (!DISCORD_TOKEN) {
     pollAllCommits(false).catch((e) => recordError('scheduled commit poll', e));
     pollAllCiRuns(false).catch((e) => recordError('scheduled CI poll', e));
     pollAllIssues().catch((e) => recordError('scheduled GitHub issues poll', e));
+    pollAllPullRequests().catch((e) => recordError('scheduled PR triage poll', e));
+    runSlaEscalationTick().catch((e) => recordError('scheduled SLA check', e));
   }, COMMIT_POLL_INTERVAL_MS).unref();
 
   setInterval(() => {
@@ -32158,6 +34000,12 @@ if (!DISCORD_TOKEN) {
       }
       for (const [k, v] of pendingAiQuickFixes.entries()) {
         if (now - (v?.createdAtMs || 0) > 24 * 60 * 60 * 1000) pendingAiQuickFixes.delete(k);
+      }
+      for (const [k, v] of pendingChatLearnedFixes.entries()) {
+        if (now - (v?.createdAtMs || 0) > 24 * 60 * 60 * 1000) pendingChatLearnedFixes.delete(k);
+      }
+      for (const [k, v] of pendingTicketKbDrafts.entries()) {
+        if (now - (v?.createdAtMs || 0) > 24 * 60 * 60 * 1000) pendingTicketKbDrafts.delete(k);
       }
       for (const [k, v] of stickyActivityState.entries()) {
         const last = Math.max(v?.lastPostedAtMs || 0, v?.lastChatMsgAtMs || 0);
