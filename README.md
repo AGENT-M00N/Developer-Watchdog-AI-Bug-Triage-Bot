@@ -3,7 +3,7 @@
 </p>
 
 <!-- AUTO:VERSION:START -->
-# DevHelper (`v12.30.1`)
+# DevHelper (`v12.32.0`)
 <!-- AUTO:VERSION:END -->
 
 ![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
@@ -20,10 +20,11 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ---
 
 <!-- AUTO:LATEST_CHANGES:START -->
-### What's New in `v12.30.1` (2026-12-30)
+### What's New in `v12.32.0` (2026-12-31)
 
-- **Bot Version Bump:** Updated the internal `BOT_VERSION` constant from `12.30.0` to `12.30.1`.
-- **Pre-Send Privacy Auditor:** Added a robust `guardPublicAiOutput` routine and privacy prompt to sanitize
+- Updated `index.js` to **v12.32.0** (from v12.31.2).
+- Added / refactored core helpers: `renderPlaygroundTab()`, `runPlaygroundTest()`, `dismissCoverageGap()`, `promoteCoverageGap()`, `renderIntegrationsTab()`, `addExternalDoc()`, `syncExternalDoc()`, `deleteExternalDoc()`.
+- Now tracking **35** slash commands, **5** message apps, and **41** live toggles.
 <!-- AUTO:LATEST_CHANGES:END -->
 
 ---
@@ -104,7 +105,7 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 | `/merge` | Merge a duplicate thread into the original thread (copies info, votes & watchers, Staff) |
 | `/faq` | Manage zero-flood auto-FAQ replies for #general (downloads, bug reporting, custom server FAQs) |
 | `/quickfix` | Manage & pin simple user-fixable workarounds in bug threads (auto-pin + worked/failed buttons) |
-| `/selfedit` | Owner-only: edit bot index.js on GitHub with syntax check, diff preview & Wispbyte auto-deploy |
+| `/selfedit` | Owner-only: edit bot index.js on GitHub with syntax check, diff preview & Git auto-deploy |
 | `/changelog` | Draft & publish a grouped Release Changelog from commits since the latest release (Staff) |
 | `/ticket` | Built-in support ticket system (post panels, claim, close, add/remove, transcript & stats) |
 | `/macro` | Zero-AI Staff Quick Macros — reusable 1-command canned replies (Staff) |
@@ -117,9 +118,9 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ## Live Feature Toggles
 
 <!-- AUTO:TOGGLES:START -->
-**33 Live Feature Toggles** *(manageable in `/dashboard open`, `/config`, or `@Bot`)*:
+**41 Live Feature Toggles** *(manageable in `/dashboard open`, `/config`, or `@Bot`)*:
 
-`auto_tag` • `auto_summary` • `auto_refresh_summary` • `assist_include_suggestions` • `community_tags` • `github_dup` • `auto_merge` • `crash_fingerprint` • `auto_draft_github_issue` • `discord_to_github_comments` • `discord_to_github_status` • `permalink_preview` • `secret_scanner` • `nl_commands` • `auto_faq` • `chat_bug_offer` • `quick_fix` • `quick_fix_pin` • `sticky_poll` • `stale_nudge` • `patrol` • `commit_review` • `skills` • `deepwiki` • `auto_backup` • `auto_digest` • `general_ai_prefilter` • `ai_custom_quickfix` • `ticket_bug_tracking` • `auto_update_responder` • `public_board` • `ticket_dm_transcript` • `support_hours`
+`auto_tag` • `auto_summary` • `auto_refresh_summary` • `assist_include_suggestions` • `community_tags` • `github_dup` • `auto_merge` • `crash_fingerprint` • `auto_draft_github_issue` • `discord_to_github_comments` • `discord_to_github_status` • `permalink_preview` • `secret_scanner` • `nl_commands` • `auto_faq` • `chat_bug_offer` • `quick_fix` • `quick_fix_pin` • `sticky_poll` • `stale_nudge` • `patrol` • `commit_review` • `skills` • `deepwiki` • `auto_backup` • `auto_digest` • `general_ai_prefilter` • `ai_custom_quickfix` • `chat_fix_learning` • `ticket_bug_tracking` • `auto_update_responder` • `public_board` • `ticket_dm_transcript` • `support_hours` • `shadow_mode` • `ticket_kb_learning` • `sla_alerts` • `pr_triage` • `discussions_sync` • `docs_drift_alerts` • `inbound_webhook_relay`
 <!-- AUTO:TOGGLES:END -->
 
 ---

@@ -1,5 +1,11 @@
 # Changelog
 
+## v12.32.0 (2026-12-31)
+
+- Updated `index.js` to **v12.32.0** (from v12.31.2).
+- Added / refactored core helpers: `renderPlaygroundTab()`, `runPlaygroundTest()`, `dismissCoverageGap()`, `promoteCoverageGap()`, `renderIntegrationsTab()`, `addExternalDoc()`, `syncExternalDoc()`, `deleteExternalDoc()`.
+- Now tracking **35** slash commands, **5** message apps, and **41** live toggles.
+
 ## v12.30.1 (2026-12-30)
 
 - **Bot Version Bump:** Updated the internal `BOT_VERSION` constant from `12.30.0` to `12.30.1`.
