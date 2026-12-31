@@ -126,7 +126,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.30.1';
+const BOT_VERSION = '12.31.2';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -381,6 +381,7 @@ const runtime = {
   faqChannelCooldownSec: DEFAULT_FAQ_CHANNEL_COOLDOWN_SEC, // min seconds between ANY two auto-FAQs in the same channel
   faqDefaultCooldownSec: DEFAULT_FAQ_COOLDOWN_SEC, // default per-FAQ per-channel cooldown
   quickFixEnabled: true, // auto-post & pin simple user-fixable workarounds in bug threads
+  chatFixLearningEnabled: true, // AI detects bug fixes shared in #general & queues 1-tap save to Quick Fixes
   quickFixAutoPin: true, // automatically pin quick-fix cards at the top of threads for easy access
   nlCommandsEnabled: true, // allow devs/mods to trigger bot actions in natural/native language with confirmation buttons
   secretScannerEnabled: true, // auto-delete leaked API keys, tokens & private keys posted in Discord channels
@@ -453,6 +454,69 @@ function combinedSignal(userSignal, timeoutMs) {
   return ctrl.signal;
 }
 
+function startTypingLoop(channel, signal = null, label = '') {
+  if (!channel || typeof channel.sendTyping !== 'function') {
+    return { stop: () => {} };
+  }
+  let stopped = false;
+  let loggedErr = false;
+  let timer = null;
+  let safetyTimer = null;
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (safetyTimer) {
+      clearTimeout(safetyTimer);
+      safetyTimer = null;
+    }
+    if (signal) {
+      try {
+        signal.removeEventListener('abort', stop);
+      } catch (_) {}
+    }
+  };
+
+  const fire = async () => {
+    if (stopped || (signal && signal.aborted)) {
+      stop();
+      return;
+    }
+    try {
+      if (channel.isThread && channel.isThread() && channel.joinable && !channel.joined) {
+        await channel.join().catch(() => {});
+      }
+      if (stopped || (signal && signal.aborted)) return;
+      await channel.sendTyping();
+    } catch (e) {
+      if (!loggedErr) {
+        loggedErr = true;
+        console.warn(
+          new Date().toISOString(),
+          `[TYPING WARN]${label ? ` (${label})` : ''} #${channel.name || channel.id}: ${e.message}`
+        );
+      }
+    }
+  };
+
+  if (signal) {
+    if (signal.aborted) return { stop: () => {} };
+    signal.addEventListener('abort', stop, { once: true });
+  }
+
+  fire();
+  timer = setInterval(fire, 7500);
+  if (typeof timer.unref === 'function') timer.unref();
+  safetyTimer = setTimeout(stop, 180000);
+  if (typeof safetyTimer.unref === 'function') safetyTimer.unref();
+
+  return { stop };
+}
+
 const activeJobs = new Map(); // channelId -> job
 const modelCooldowns = new Map(); // "provider:model" -> { untilMs, reason }
 const recentBotTagEdits = new Map(); // threadId -> expiresAtMs (distinguishes bot vs manual edits)
@@ -492,6 +556,8 @@ let lastDashboardSyncActionMs = 0;
 const pushedDiscordToGhMsgs = new Map(); // discordMsgId -> pushedAtMs (deduplicates Discord->GitHub comment pushes)
 const pendingSelfEdits = new Map(); // editId -> staged GitHub self-edit awaiting owner confirmation
 const pendingAiQuickFixes = new Map(); // approvalId -> { guildId, threadId, title, steps, createdAtMs }
+const pendingChatLearnedFixes = new Map(); // learnId -> { guildId, channelId, msgId, authorName, bugTitle, steps, topics, sourceUrl, createdAtMs }
+const chatFixLearnChannelCd = new Map(); // channelId -> lastMs
 const chatChannelStats = new Map(); // channelId -> { guildId, channelName, prefilterPassed, prefilterSkipped, faqHits, bugOffers, lastAtMs }
 const opQaUserCooldowns = new Map(); // threadId:userId -> lastMs
 const opQaCapNoticeCd = new Map(); // threadId:userId -> lastMs
@@ -1369,6 +1435,7 @@ function reloadRuntimeConfig() {
   runtime.faqChannelCooldownSec = Math.max(15, Math.min(3600, Number(dbGetConfig('faq_channel_cooldown_sec', String(DEFAULT_FAQ_CHANNEL_COOLDOWN_SEC))) || DEFAULT_FAQ_CHANNEL_COOLDOWN_SEC));
   runtime.faqDefaultCooldownSec = Math.max(30, Math.min(7200, Number(dbGetConfig('faq_default_cooldown_sec', String(DEFAULT_FAQ_COOLDOWN_SEC))) || DEFAULT_FAQ_COOLDOWN_SEC));
   runtime.quickFixEnabled = dbGetConfig('quick_fix_enabled', 'true') !== 'false';
+  runtime.chatFixLearningEnabled = dbGetConfig('chat_fix_learning_enabled', 'true') !== 'false';
   runtime.quickFixAutoPin = dbGetConfig('quick_fix_auto_pin', 'true') !== 'false';
   runtime.nlCommandsEnabled = dbGetConfig('nl_commands_enabled', 'true') !== 'false';
   runtime.secretScannerEnabled = dbGetConfig('secret_scanner_enabled', 'true') !== 'false';
@@ -2412,7 +2479,7 @@ function recordChatChannelStat(channel, field) {
 }
 
 const GENERAL_PREFILTER_CUE_RE =
-  /(\?|\b(how|where|why|what|when|can\s+i|does\s+it|is\s+there|anyone|help|error|bug|crash|crashes|crashing|freeze|frozen|stuck|broken|not\s+working|doesn'?t\s+work|cant|can'?t|unable|failed|fail|issue|glitch|problem|fix|download|install|update|apk|login|sign\s*in|logout|logged\s+out|version|release|link|github|playback|audio|skip|pause|stops|loading|blank|black\s+screen|cache|eta|upcoming|next\s+update|new\s+update|kab\s+aayega|kab\s+ayega|kaise|kaha|kyu|nahi\s+chal|kam\s+nahi|problem\s+aa)\b)/i;
+  /(\?|\b(how|where|why|what|when|can\s+i|does\s+it|is\s+there|anyone|help|error|bug|crash|crashes|crashing|freeze|frozen|stuck|broken|not\s+working|doesn'?t\s+work|cant|can'?t|unable|failed|fail|issue|glitch|problem|fix|fixed|fixes|fixing|workaround|solution|solved|solve|reinstall|clear\s+cache|clear\s+data|relogin|re-login|battery|optimization|turn\s+off|disable|enable|restart|settings|worked\s+for\s+me|download|install|update|apk|login|sign\s*in|logout|logged\s+out|version|release|link|github|playback|audio|skip|pause|stops|loading|blank|black\s+screen|cache|eta|upcoming|next\s+update|new\s+update|kab\s+aayega|kab\s+ayega|kaise|kaha|kyu|nahi\s+chal|kam\s+nahi|problem\s+aa|theek\s+ho|thik\s+ho|fix\s+ho)\b)/i;
 
 function passesGeneralChatAiPrefilter(guildId, rawText, hasMedia = false) {
   if (hasMedia) return true;
@@ -2421,12 +2488,31 @@ function passesGeneralChatAiPrefilter(guildId, rawText, hasMedia = false) {
   if (CHAT_BUG_STACK_TRACE_RE.test(text)) return true;
   if (GENERAL_PREFILTER_CUE_RE.test(text)) return true;
 
-  // Also pass if the message matches any configured FAQ keyword token for this server
+  // Also pass if the message matches any configured FAQ or saved Quick-Fix topic token for this server
   try {
     const low = text.toLowerCase();
     const activeFaqs = dbGetFaqs(guildId, true);
     for (const f of activeFaqs) {
       const groups = Array.isArray(f.match_groups) ? f.match_groups : [];
+      for (const rule of groups) {
+        if (!Array.isArray(rule) || rule.length === 0) continue;
+        for (const group of rule) {
+          for (const syn of String(group).split('|')) {
+            const clean = syn.trim().toLowerCase();
+            if (clean.length >= 3 && low.includes(clean)) return true;
+          }
+        }
+      }
+    }
+    const activeQfs = dbGetQuickFixes(guildId, true);
+    for (const q of activeQfs) {
+      const titleWords = String(q.title || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 4 && !STOP_WORDS.has(w));
+      if (titleWords.some((w) => low.includes(w))) return true;
+      const groups = Array.isArray(q.match_groups) ? q.match_groups : [];
       for (const rule of groups) {
         if (!Array.isArray(rule) || rule.length === 0) continue;
         for (const group of rule) {
@@ -6117,7 +6203,7 @@ const NL_COMMAND_SYSTEM_PROMPT = [
   '12. "add_memory" — Save a permanent staff knowledge note (`/memory add`). Put the clean note in `nl_text`.',
   '13. "post_faq" — Post a saved FAQ entry into this channel. Put exact FAQ ID from SAVED FAQS in `nl_id`.',
   '14. "cancel_jobs" — Stop/cancel an in-progress bot command/summary. Set `nl_all` to "true" if they asked to stop all jobs, else "false".',
-  '15. "toggle_setting" (Admin only) — Change ONE safe automation toggle. `nl_setting_key` MUST be one of: auto_tag, auto_summary, assist_mode, patrol, commit_review, community_tags, github_dup, auto_merge, chat_bug_offer, auto_faq, quick_fix, quick_fix_pin, sticky_poll, stale_nudge, auto_refresh_summary, skills, nl_commands, secret_scanner, permalink_preview, auto_draft_github_issue, discord_to_github_comments, discord_to_github_status. `nl_setting_value` MUST be "true"/"false" (or for assist_mode: "auto"|"manual"|"off").',
+  '15. "toggle_setting" (Admin only) — Change ONE safe automation toggle. `nl_setting_key` MUST be one of: auto_tag, auto_summary, assist_mode, patrol, commit_review, community_tags, github_dup, auto_merge, chat_bug_offer, auto_faq, quick_fix, quick_fix_pin, chat_fix_learning, general_ai_prefilter, auto_update_responder, sticky_poll, stale_nudge, auto_refresh_summary, skills, nl_commands, secret_scanner, permalink_preview, auto_draft_github_issue, discord_to_github_comments, discord_to_github_status. `nl_setting_value` MUST be "true"/"false" (or for assist_mode: "auto"|"manual"|"off").',
   '16. "snooze_thread" — Temporarily silence/pause/mute/snooze the bot in this thread or channel while devs diagnose (triggers on "shut up", "be quiet", "snooze", "pause here", "stop messaging", "chup", "mute yourself", "wake up", "unsnooze", "resume", etc. in ANY language). Set `nl_mode` to "on" (snooze) or "off" (wake up/unsnooze). Put requested duration in MINUTES as a plain integer string in `nl_id` (default "60" if no duration mentioned; e.g. "30" for 30m, "120" for 2h, "1440" for 24h).',
   '',
   'OUTPUT RULES:',
@@ -6128,18 +6214,23 @@ const NL_COMMAND_SYSTEM_PROMPT = [
 ].join('\n');
 
 const GENERAL_CHAT_AI_PROMPT = [
-  `You are a fast, semantic message classifier for normal Discord chat channels (like #general) on the ${PROJECT_NAME} support server.`,
-  'You receive the recent chat context, the latest user message (in English, Hinglish, or any language), and the list of active server FAQs.',
+  `You are a fast, high-accuracy semantic message classifier for normal Discord chat channels (like #general) on the ${PROJECT_NAME} support server.`,
+  'You receive the recent chat context (so you understand replies and ongoing conversations), the latest message (in English, Hinglish, Hindi, or any language), ACTIVE SERVER FAQS, SAVED QUICK FIXES, and optional DEV UPDATES.',
   '',
-  'Decide ONE exact `chat_intent`:',
-  '- "faq": The user is genuinely asking a question (or confused about something) that is DIRECTLY answered by one of the listed ACTIVE FAQs — even if phrased completely differently! Set `matched_faq_id` to the exact FAQ id.',
-  '  - IMPORTANT: If the user is reporting a live recurring app bug (e.g. "keeps logging me out after 5 seconds", "crashes every time I skip"), choose "bug_report" instead of a generic FAQ.',
-  `- "bug_report": ONLY when the user is actively reporting a NEW, concrete software bug, crash, freeze, or broken feature they are experiencing in ${PROJECT_NAME} that needs a #bug-reports thread.`,
-  '- "update_status" (ONLY when update_status is in Allowed Intents): The user is explicitly asking when the next update/release/fix is coming, asking for an ETA, or asking what devs are currently working on / whether a specific fix is coming soon. Write a concise, helpful 1–3 sentence public-safe answer in `update_reply` grounded STRICTLY in the provided DEV UPDATES & RELEASE CONTEXT. NEVER invent an ETA or release date — if none is stated, say no confirmed ETA yet and share only the verified status.',
-  '- "none": Normal conversation, opinions, jokes, greetings, venting casually about bugs/releases without asking a question, or unrelated chat. Be very conservative: when in doubt, ALWAYS return "none" so the bot never interrupts normal chat!',
+  'Decide ONE exact `chat_intent` from the Allowed Intents list:',
+  '- "quick_fix" (ONLY when quick_fix is allowed): The user is experiencing a bug, crash, or glitch that is DIRECTLY solved by one of the listed SAVED QUICK FIXES — even if phrased completely differently! Set `matched_quick_fix_id` to the exact Quick Fix ID, and write a warm, concise 1–3 sentence reply in `quick_fix_reply` grounded STRICTLY in that saved fix (NEVER invent extra steps or URLs). Prefer "quick_fix" over "bug_report" when a saved Quick Fix already solves their exact issue!',
+  '- "faq" (ONLY when faq is allowed): The user is genuinely asking a question (or confused about something) DIRECTLY answered by one of the listed ACTIVE FAQs — even if phrased differently! Set `matched_faq_id` to the exact FAQ id.',
+  '  - IMPORTANT: If the user is reporting a live recurring app bug not solved by a saved Quick Fix, choose "bug_report" instead of a generic FAQ.',
+  '- "community_fix" (ONLY when community_fix is allowed): Someone (a user OR staff/dev) is sharing a CONCRETE, actionable workaround or fix for a specific app bug/issue (using recent chat context if they replied to a bug report — e.g. "to fix the login loop clear cache and relogin", "turning off battery saver fixed the background pause for me").',
+  '  - Set `already_covered` to `true` if an existing SAVED QUICK FIX or ACTIVE FAQ already covers this exact same fix.',
+  '  - Otherwise set `already_covered` to `false`, `learned_bug_title` to a crisp 3–8 word bug name (e.g. "Audio Pausing in Background"), `learned_fix_steps` to 1–4 short, neutral numbered steps (NO Discord usernames, NO links, NO personal info, NO jokes), and `learned_fix_topics` to 3–5 short comma-separated keywords.',
+  '  - NEVER trigger "community_fix" for vague replies like "fixed it!", "it works now", "reinstall maybe?", jokes, trolling, or harmful steps (like telling users to delete accounts or install sketchy APKs).',
+  `- "bug_report" (ONLY when bug_report is allowed): The user is actively reporting a NEW, concrete software bug, crash, freeze, or broken feature they are experiencing in ${PROJECT_NAME} that is NOT solved by a saved Quick Fix and needs a #bug-reports thread.`,
+  '- "update_status" (ONLY when update_status is allowed): The user is explicitly asking when the next update/release/fix is coming, asking for an ETA, or asking what devs are currently working on. Write a concise 1–3 sentence public-safe answer in `update_reply` grounded STRICTLY in DEV UPDATES & RELEASE CONTEXT. NEVER invent ETAs or dates.',
+  '- "none": Normal conversation, opinions, jokes, greetings, venting casually without asking a question, or unrelated chat. Be conservative: when in doubt, ALWAYS return "none"!',
   '',
   'Set `confidence` to "high" ONLY when unmistakably clear; otherwise "medium" or "low".',
-  'Respond with ONLY valid JSON with keys: chat_intent, matched_faq_id, update_reply, confidence, reason',
+  'Respond with ONLY valid JSON with keys: chat_intent, matched_faq_id, matched_quick_fix_id, quick_fix_reply, update_reply, learned_bug_title, learned_fix_steps, learned_fix_topics, already_covered, confidence, reason',
 ].join('\n');
 
 const DEV_FEED_SANITIZER_PROMPT = [
@@ -7077,6 +7168,11 @@ const KNOWN_JSON_KEYS = [
   'summary_text',
   'safe_to_send',
   'clean_reply',
+  'quick_fix_reply',
+  'learned_bug_title',
+  'learned_fix_steps',
+  'learned_fix_topics',
+  'already_covered',
 ];
 
 function unescapeLooseJsonString(s) {
@@ -9201,17 +9297,31 @@ async function verifyChatBugOfferWithAi(guildId, rawText, hasMedia = false, rece
 }
 
 async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opts = {}) {
-  const empty = { intent: 'none', faq: null, confidence: 'low', reason: '', provider: null };
+  const empty = {
+    intent: 'none',
+    faq: null,
+    quickFix: null,
+    quickFixReply: '',
+    updateReply: '',
+    learnedFix: null,
+    alreadyCovered: false,
+    confidence: 'low',
+    reason: '',
+    provider: null,
+  };
   if (!db || !guildId) return empty;
   if (!runtime.ai && runtime.codingEndpoints.length === 0) return empty;
   if (!opts.bypassBudget && !hasBackgroundBudget()) return empty;
 
   const text = String(rawText || '').trim();
   const stripped = text.replace(/https?:\/\/\S+|<a?:\w+:\d+>|<@!?\d+>|<#\d+>/g, '').trim();
-  if (stripped.length < (hasMedia ? 6 : 12) || text.length > 600) return empty;
+  if (stripped.length < (hasMedia ? 6 : 12) || text.length > 900) return empty;
 
   seedDefaultFaqsForGuild(guildId, true);
+  seedDefaultQuickFixesForGuild(guildId, true);
   const activeFaqs = dbGetFaqs(guildId, true);
+  const activeQfs = dbGetQuickFixes(guildId, true);
+
   const faqCatalog = activeFaqs.length
     ? activeFaqs
         .map((f) => {
@@ -9221,27 +9331,51 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
         .join('\n')
     : '(none)';
 
+  const qfCatalog = activeQfs.length
+    ? activeQfs
+        .map((q) => {
+          const hints = formatFaqKeywordSpec(q.match_groups);
+          const stepPrev = truncate(String(q.steps || '').replace(/\s+/g, ' ').trim(), 150);
+          return `- ${q.id} | "${truncate(q.title, 90)}"${hints ? ` | topics: ${truncate(hints, 80)}` : ''} | fix: ${stepPrev}`;
+        })
+        .join('\n')
+    : '(none)';
+
+  const canQuickFix = opts.allowQuickFix !== false && runtime.quickFixEnabled && activeQfs.length > 0;
   const canFaq = opts.allowFaq !== false && runtime.autoFaqEnabled && activeFaqs.length > 0;
+  const canFixLearning = opts.allowFixLearning === true && runtime.chatFixLearningEnabled && runtime.quickFixEnabled && stripped.length >= 22;
   const bugEligible = isChatMessageEligibleForBugOffer(text, hasMedia);
   const canBug = opts.allowBug !== false && runtime.chatBugOfferEnabled && bugEligible;
   const canUpdate = opts.allowUpdate !== false && runtime.autoUpdateResponderEnabled;
-  if (!canFaq && !canBug && !canUpdate) return empty;
+  if (!canQuickFix && !canFaq && !canFixLearning && !canBug && !canUpdate) return empty;
 
   const devDigest = canUpdate ? getDevFeedDigest(guildId, 8) : '';
   const recentContext = String(opts.recentContext || '').trim();
   const prompt =
-    `Allowed Intents: ${[canFaq ? 'faq' : null, canBug ? 'bug_report' : null, canUpdate ? 'update_status' : null, 'none'].filter(Boolean).join(', ')}\n` +
+    `Allowed Intents: ${[
+      canQuickFix ? 'quick_fix' : null,
+      canFaq ? 'faq' : null,
+      canFixLearning ? 'community_fix' : null,
+      canBug ? 'bug_report' : null,
+      canUpdate ? 'update_status' : null,
+      'none',
+    ]
+      .filter(Boolean)
+      .join(', ')}\n` +
     `Has Attached Media/Screenshot: ${hasMedia ? 'yes' : 'no'}\n\n` +
-    (recentContext ? `RECENT CHANNEL CONTEXT:\n${truncate(recentContext, 800)}\n\n` : '') +
+    (recentContext ? `RECENT CHANNEL CONTEXT:\n${truncate(recentContext, 1000)}\n\n` : '') +
+    `SAVED QUICK FIXES (match semantically when a user hits one of these bugs):\n${qfCatalog}\n\n` +
     `ACTIVE SERVER FAQS:\n${faqCatalog}\n\n` +
     (devDigest ? `DEV UPDATES & RELEASE CONTEXT (public-safe facts ONLY):\n${truncate(devDigest, 1200)}\n\n` : '') +
-    `USER MESSAGE:\n"${truncate(text, 480)}"\n\n` +
+    `USER MESSAGE:\n"${truncate(text, 750)}"\n\n` +
     'Return ONLY the JSON object.';
 
   try {
-    const res = await analyzeWithFallback(GENERAL_CHAT_AI_PROMPT, prompt, prompt, [], null, true, 'fast');
+    const res = await analyzeWithFallback(GENERAL_CHAT_AI_PROMPT, prompt, trimMiddle(prompt, 4200), [], null, true, 'fast');
     const data = parseSummary(res.text);
-    const intent = ['faq', 'bug_report', 'update_status', 'none'].includes(String(data?.chat_intent || '').trim().toLowerCase())
+    const intent = ['quick_fix', 'faq', 'community_fix', 'bug_report', 'update_status', 'none'].includes(
+      String(data?.chat_intent || '').trim().toLowerCase()
+    )
       ? String(data.chat_intent).trim().toLowerCase()
       : 'none';
     const conf = ['high', 'medium', 'low'].includes(String(data?.confidence || '').trim().toLowerCase())
@@ -9249,19 +9383,47 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
       : 'low';
     const reason = String(data?.reason || '').trim();
     const faqId = String(data?.matched_faq_id || '').trim();
+    const qfId = String(data?.matched_quick_fix_id || '').trim();
+    const quickFixReply = String(data?.quick_fix_reply || '').trim();
     const updateReply = String(data?.update_reply || '').trim();
-    const faq = intent === 'faq' && faqId ? dbGetFaqById(guildId, faqId) : null;
+    const alreadyCovered = data?.already_covered === true || String(data?.already_covered || '').toLowerCase() === 'true';
+    const learnedTitle = String(data?.learned_bug_title || '').trim();
+    const learnedSteps = String(data?.learned_fix_steps || '').trim();
+    const learnedTopics = String(data?.learned_fix_topics || '').trim();
 
+    const faq = intent === 'faq' && faqId ? dbGetFaqById(guildId, faqId) : null;
+    const quickFix = intent === 'quick_fix' && qfId ? dbGetQuickFixById(guildId, qfId) : null;
+
+    if (intent === 'quick_fix' && (!quickFix || !quickFix.enabled || !canQuickFix)) {
+      return { ...empty, reason, provider: res.provider };
+    }
     if (intent === 'faq' && (!faq || !faq.enabled || !canFaq)) {
-      return { intent: 'none', faq: null, updateReply: '', confidence: 'low', reason, provider: res.provider };
+      return { ...empty, reason, provider: res.provider };
+    }
+    if (intent === 'community_fix' && (!canFixLearning || alreadyCovered || learnedTitle.length < 5 || learnedSteps.length < 20)) {
+      return { ...empty, alreadyCovered, reason, provider: res.provider };
     }
     if (intent === 'bug_report' && !canBug) {
-      return { intent: 'none', faq: null, updateReply: '', confidence: 'low', reason, provider: res.provider };
+      return { ...empty, reason, provider: res.provider };
     }
     if (intent === 'update_status' && (!canUpdate || updateReply.length < 12)) {
-      return { intent: 'none', faq: null, updateReply: '', confidence: 'low', reason, provider: res.provider };
+      return { ...empty, reason, provider: res.provider };
     }
-    return { intent, faq, updateReply, confidence: conf, reason, provider: res.provider };
+    return {
+      intent,
+      faq,
+      quickFix,
+      quickFixReply,
+      updateReply,
+      learnedFix:
+        intent === 'community_fix'
+          ? { title: learnedTitle.slice(0, 120), steps: learnedSteps.slice(0, 1600), topics: learnedTopics.slice(0, 300) }
+          : null,
+      alreadyCovered,
+      confidence: conf,
+      reason,
+      provider: res.provider,
+    };
   } catch (e) {
     console.warn(new Date().toISOString(), `[GENERAL CHAT AI WARN] ${e.message}`);
     return empty;
@@ -9270,7 +9432,14 @@ async function classifyGeneralChatWithAi(guildId, rawText, hasMedia = false, opt
 
 async function evaluateGeneralChatMessageWithAi(message) {
   if (!db || !message || !message.guild || !message.channel) return false;
-  if (!runtime.autoFaqEnabled && !runtime.chatBugOfferEnabled && !runtime.autoUpdateResponderEnabled) return false;
+  if (
+    !runtime.autoFaqEnabled &&
+    !runtime.chatBugOfferEnabled &&
+    !runtime.autoUpdateResponderEnabled &&
+    !runtime.quickFixEnabled
+  ) {
+    return false;
+  }
   if (message.channel.isThread()) return false; // Never interrupt forum threads (/assist handles those)
   if (isTicketBugChannel(message.channel) || dbGetTicketByChannel(message.channel.id)) return false; // Never run #general FAQ/update/bug offers inside ticket channels
   if (isChannelInExcludedForum(message.channel) || isChannelSnoozed(message.channel.id)) return false;
@@ -9284,29 +9453,37 @@ async function evaluateGeneralChatMessageWithAi(message) {
   const text = String(message.cleanContent || '').trim();
   const hasMedia = Boolean(message.attachments && message.attachments.size > 0);
   const stripped = text.replace(/https?:\/\/\S+|<a?:\w+:\d+>|<@!?\d+>|<#\d+>/g, '').trim();
-  if (stripped.length < (hasMedia ? 6 : 12) || text.length > 600) return false;
+  if (stripped.length < (hasMedia ? 6 : 12) || text.length > 900) return false;
 
-  // Never interrupt staff/mods chatting in #general
+  // Staff/mods are NEVER interrupted in #general, EXCEPT we can silently learn fixes they share (0 reply in #general!)
   const member = message.member || (await message.guild.members.fetch(message.author.id).catch(() => null));
   const perms = message.channel.permissionsFor?.(member) || member?.permissions;
-  if (isStaffMember(perms, member, message.guildId)) return false;
+  const isStaff = isStaffMember(perms, member, message.guildId);
 
   const now = Date.now();
   const chId = message.channel.id;
   const userId = message.author.id;
 
   const globalFaqCdMs = Math.max(15, Number(runtime.faqChannelCooldownSec) || DEFAULT_FAQ_CHANNEL_COOLDOWN_SEC) * 1000;
-  const faqReady = runtime.autoFaqEnabled && now - (faqChannelLastTrigger.get(chId) || 0) >= globalFaqCdMs;
+  const globalChatReplyReady = now - (faqChannelLastTrigger.get(chId) || 0) >= globalFaqCdMs;
+  const faqReady = !isStaff && runtime.autoFaqEnabled && globalChatReplyReady;
+  const quickFixReplyReady = !isStaff && runtime.quickFixEnabled && globalChatReplyReady;
   const bugOfferReady =
+    !isStaff &&
     runtime.chatBugOfferEnabled &&
     isChatMessageEligibleForBugOffer(text, hasMedia) &&
     now - (chatBugOfferUserCd.get(userId) || 0) >= CHAT_BUG_OFFER_USER_CD_MS &&
     now - (chatBugOfferChannelCd.get(chId) || 0) >= CHAT_BUG_OFFER_CH_CD_MS;
   const updCdMs = Math.max(30, Number(runtime.updateResponderCooldownSec) || 300) * 1000;
-  const updateReady = runtime.autoUpdateResponderEnabled && now - (updateResponderChannelCd.get(chId) || 0) >= updCdMs;
+  const updateReady = !isStaff && runtime.autoUpdateResponderEnabled && now - (updateResponderChannelCd.get(chId) || 0) >= updCdMs;
+  const fixLearningReady =
+    runtime.chatFixLearningEnabled &&
+    runtime.quickFixEnabled &&
+    stripped.length >= 22 &&
+    now - (chatFixLearnChannelCd.get(chId) || 0) >= 120 * 1000;
 
   // Skip AI call completely if all eligible actions are on cooldown or filtered out (0 tokens!)
-  if (!faqReady && !bugOfferReady && !updateReady) return false;
+  if (!faqReady && !quickFixReplyReady && !bugOfferReady && !updateReady && !fixLearningReady) return false;
 
   // Zero-AI Pre-Filter (default ON): skip casual small talk before spending an AI call, while counting stats per channel
   if (runtime.generalAiPrefilterEnabled) {
@@ -9324,25 +9501,166 @@ async function evaluateGeneralChatMessageWithAi(message) {
   if (now - lastAiBurstMs < 6000) return false;
   generalChatAiBurstCd.set(chId, now);
 
-  // Pull the last 5 messages (+ replied-to message) so AI sees the real conversation context!
-  const recentContext = await getRecentGeneralChatContext(message, 5);
+  // Pull the last 6 messages (+ replied-to message) so AI sees the real conversation context!
+  const recentContext = await getRecentGeneralChatContext(message, 6);
 
   const res = await classifyGeneralChatWithAi(message.guildId, text, hasMedia, {
     allowFaq: faqReady,
+    allowQuickFix: quickFixReplyReady,
     allowBug: bugOfferReady,
     allowUpdate: updateReady,
+    allowFixLearning: fixLearningReady,
     recentContext,
   });
 
   if (res.confidence !== 'high' || res.intent === 'none') return false;
 
-  if (res.intent === 'update_status' && res.updateReply && updateReady) {
-    const guarded = await guardPublicAiOutput(res.updateReply, {
-      contextLabel: 'general-chat update_status',
+  // 1. Silent Community Fix Learning from #general -> queues 1-tap Staff Approval Card (NEVER clutters #general!)
+  if (res.intent === 'community_fix' && res.learnedFix && fixLearningReady) {
+    const rawTitle = scrubSensitiveAndPrivateText(res.learnedFix.title, { stripNonGithubUrls: true });
+    const rawSteps = scrubSensitiveAndPrivateText(res.learnedFix.steps, { stripNonGithubUrls: true })
+      .replace(/\b(?:discord\.gg|discord\.com\/invite)\/\S+/gi, '[invite removed]')
+      .trim();
+    const guarded = await guardPublicAiOutput(`${rawTitle}\n${rawSteps}`, {
+      contextLabel: 'learned-community-fix',
       guildId: message.guildId,
     });
-    if (!guarded.safe || !guarded.text) {
-      log(`[UPDATE RESPONDER BLOCKED] Pre-send privacy filter blocked reply in #${message.channel.name}: ${guarded.reason || 'unsafe'}`);
+    if (!guarded.safe || rawTitle.length < 4 || rawSteps.length < 18) {
+      log(`[CHAT FIX LEARN BLOCKED] Privacy guard blocked learned fix in #${message.channel.name}: ${guarded.reason || 'unsafe'}`);
+      return false;
+    }
+
+    chatFixLearnChannelCd.set(chId, now);
+    const learnId = crypto.randomBytes(6).toString('hex');
+    const authorName = message.member?.displayName || message.author.globalName || message.author.username;
+    pendingChatLearnedFixes.set(learnId, {
+      guildId: message.guildId,
+      channelId: chId,
+      msgId: message.id,
+      authorName,
+      bugTitle: rawTitle.slice(0, 120),
+      steps: rawSteps.slice(0, 1600),
+      topics: scrubSensitiveAndPrivateText(res.learnedFix.topics || '', { stripNonGithubUrls: true }).slice(0, 300),
+      sourceUrl: message.url,
+      createdAtMs: now,
+    });
+
+    const embed = new EmbedBuilder()
+      .setColor(0x1abc9c)
+      .setTitle('💡 New Bug Fix Spotted in Chat — Save to Quick Fixes?')
+      .setDescription(
+        `**Detected Bug:** ${truncate(rawTitle, 120)}\n` +
+          `**Shared By:** ${isStaff ? '🛡️ Staff' : '👤 Member'} **${authorName}** in <#${chId}> ([Jump to message ↗](${message.url}))\n\n` +
+          `**Extracted Steps:**\n${truncate(rawSteps, 1200)}` +
+          (res.learnedFix.topics ? `\n\n**AI Topic Hints:** \`${truncate(res.learnedFix.topics, 200)}\`` : '')
+      )
+      .setFooter({ text: 'Approve to add this to Quick Fixes so the bot automatically helps future users in #general & #bug-reports' })
+      .setTimestamp();
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`cfl_approve:${learnId}`)
+        .setLabel('Approve & Save Fix')
+        .setStyle(ButtonStyle.Success)
+        .setEmoji('✅'),
+      new ButtonBuilder()
+        .setCustomId(`cfl_edit:${learnId}`)
+        .setLabel('Edit & Save')
+        .setStyle(ButtonStyle.Primary)
+        .setEmoji('✏️'),
+      new ButtonBuilder()
+        .setCustomId(`cfl_reject:${learnId}`)
+        .setLabel('Ignore')
+        .setStyle(ButtonStyle.Secondary)
+        .setEmoji('❌')
+    );
+
+    await sendToConfirmChannel(message.guild, '', [embed], [row]).catch(() => {});
+    log(`[CHAT FIX LEARN] Queued "${rawTitle}" from #${message.channel.name} (${authorName}) via ${res.provider}`);
+    return true;
+  }
+
+  // 2. AI-Matched Saved Quick Fix Reply right in #general!
+  if (res.intent === 'quick_fix' && res.quickFix && quickFixReplyReady) {
+    const matchedQf = res.quickFix;
+    const entryCdMs = Math.max(30, Number(runtime.faqDefaultCooldownSec) || DEFAULT_FAQ_COOLDOWN_SEC) * 1000;
+    const entryKey = `${chId}:qf:${matchedQf.id}`;
+    if (now - (faqEntryChannelLastTrigger.get(entryKey) || 0) < entryCdMs) {
+      return false;
+    }
+
+    const typing = startTypingLoop(message.channel, null, 'general-quickfix');
+    let replyBody = '';
+    try {
+      if (res.quickFixReply && res.quickFixReply.length >= 20) {
+        const guarded = await guardPublicAiOutput(res.quickFixReply, {
+          contextLabel: 'general-chat quick_fix',
+          guildId: message.guildId,
+          allowMarkdown: true,
+        });
+        if (guarded.safe && guarded.text) replyBody = guarded.text;
+      }
+      if (!replyBody) {
+        replyBody = scrubSensitiveAndPrivateText(matchedQf.steps, { stripNonGithubUrls: false });
+      }
+    } finally {
+      typing.stop();
+    }
+    if (!replyBody) return false;
+
+    faqChannelLastTrigger.set(chId, now);
+    faqEntryChannelLastTrigger.set(entryKey, now);
+
+    const btnRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`chat_report:create:${chId}:${message.id}:${userId}`)
+        .setLabel('Still Broken? Report Bug')
+        .setStyle(ButtonStyle.Primary)
+        .setEmoji('🐛'),
+      new ButtonBuilder()
+        .setCustomId(`faq_dismiss:${userId}:qf_${matchedQf.id}`)
+        .setLabel('Dismiss')
+        .setStyle(ButtonStyle.Secondary)
+        .setEmoji('🗑️')
+    );
+
+    const sent = await message
+      .reply({
+        content:
+          `🛠️ **Quick Fix — ${truncate(matchedQf.title, 100)}:**\n${truncate(replyBody, 1750)}\n` +
+          `-# 🤖 AI-Matched Quick Fix (\`${matchedQf.id}\`) • Tap **Still Broken? Report Bug** if this didn't solve it`,
+        components: [btnRow],
+        flags: MessageFlags.SuppressNotifications,
+        allowedMentions: { repliedUser: false, parse: [] },
+      })
+      .catch(() => null);
+
+    if (!sent) return false;
+    try {
+      db.prepare('UPDATE quick_fixes SET uses_count = uses_count + 1 WHERE guild_id = ? AND id = ?').run(
+        message.guildId,
+        matchedQf.id
+      );
+    } catch (_) {}
+    recordChatChannelStat(message.channel, 'faqHits');
+    log(`[AUTO-QUICKFIX CHAT] Replied with "${matchedQf.id}" in #${message.channel.name} for ${message.author.username} via ${res.provider}`);
+    return true;
+  }
+
+  // 3. Privacy-Audited Update / ETA Responder
+  if (res.intent === 'update_status' && res.updateReply && updateReady) {
+    const typing = startTypingLoop(message.channel, null, 'general-update');
+    let guarded = null;
+    try {
+      guarded = await guardPublicAiOutput(res.updateReply, {
+        contextLabel: 'general-chat update_status',
+        guildId: message.guildId,
+      });
+    } finally {
+      typing.stop();
+    }
+    if (!guarded || !guarded.safe || !guarded.text) {
+      log(`[UPDATE RESPONDER BLOCKED] Pre-send privacy filter blocked reply in #${message.channel.name}: ${guarded?.reason || 'unsafe'}`);
       return false;
     }
     updateResponderChannelCd.set(chId, now);
@@ -11405,7 +11723,6 @@ async function runPostIntakeDuplicateCheck(thread, transcript, signal = null) {
 // ---------------------------------------------------------------------------
 function scheduleAssistFollowUp(thread, delayMs = ASSIST_FOLLOWUP_DEBOUNCE_MS) {
   if (!thread || !thread.isThread() || !db) return;
-  thread.sendTyping().catch(() => {});
   const existing = pendingAssistTimers.get(thread.id);
   if (existing) clearTimeout(existing);
 
@@ -11501,6 +11818,8 @@ async function runBugAssistantCheck(threadId, opts = {}) {
     }
   }
 
+  const assistTyping = (trigger === 'followup' || trigger === 'manual') ? startTypingLoop(thread, signal, 'assist') : { stop: () => {} };
+  try {
   const { records } = await fetchThreadMessages(thread, signal, { includeSelfBot: true, maxMessages: 30 });
   throwIfAborted(signal);
   if (records.length === 0) {
@@ -11560,9 +11879,6 @@ async function runBugAssistantCheck(threadId, opts = {}) {
         : 'Remember: If the bug is ALREADY clear and noticeable from the title, description, screenshots, or discussion, set clarity_status="CLEAR" and should_reply=false (unless is_followup=true and you should send a 1-line wrap-up thank-you).\n') +
     'Return ONLY the valid JSON object.';
 
-  if (trigger === 'followup' || trigger === 'manual') {
-    thread.sendTyping().catch(() => {});
-  }
   const res = await analyzeWithFallback(BUG_ASSISTANT_SYSTEM_PROMPT, prompt, trimMiddle(prompt, 7000), analyzed, signal, true, 'fast');
   throwIfAborted(signal);
   const data = parseSummary(res.text);
@@ -11692,6 +12008,9 @@ async function runBugAssistantCheck(threadId, opts = {}) {
   }
 
   return { ok: true, status: isFinalTurn ? 'replied_done' : 'replied_active', turns: nextTurns, reason, provider: res.provider };
+  } finally {
+    assistTyping.stop();
+  }
 }
 
 // Semantic Commit-Diff Matcher (connects commits to open threads WITHOUT needing thread IDs; ALWAYS asks confirmation!)
@@ -12833,6 +13152,7 @@ const DASHBOARD_BOOL_SETTINGS = {
   auto_digest: { dbKey: 'auto_digest_enabled', get: () => runtime.autoDigestEnabled },
   general_ai_prefilter: { dbKey: 'general_ai_prefilter_enabled', get: () => runtime.generalAiPrefilterEnabled },
   ai_custom_quickfix: { dbKey: 'ai_custom_quickfix_enabled', get: () => runtime.aiCustomQuickfixEnabled },
+  chat_fix_learning: { dbKey: 'chat_fix_learning_enabled', get: () => runtime.chatFixLearningEnabled },
   ticket_bug_tracking: { dbKey: 'ticket_bug_enabled', get: () => runtime.ticketBugEnabled },
   auto_update_responder: { dbKey: 'auto_update_responder_enabled', get: () => runtime.autoUpdateResponderEnabled },
   public_board: { dbKey: 'public_board_enabled', get: () => runtime.publicBoardEnabled },
@@ -13436,7 +13756,8 @@ const TOGGLE_GROUPS = [
       ['auto_faq', 'Auto-FAQ Responder (#general AI)', 'Answers repeat questions in monitored chat channels with cooldowns'],
       ['auto_update_responder', 'Auto Update / ETA Responder (#general AI)', 'Answers "when next update?" using Dev Feed & GitHub releases'],
       ['chat_bug_offer', '1-Tap Chat Bug Report Offer (#general AI)', '2-stage AI verified bug offer with open-issue check & auto-hide'],
-      ['quick_fix', 'Auto Quick-Fix Suggestions', 'Matches saved Quick Fixes on new bug reports'],
+      ['quick_fix', 'Auto Quick-Fix Suggestions (#bug-reports & #general)', 'AI semantically matches saved Quick Fixes on bug reports and #general chat'],
+      ['chat_fix_learning', 'Learn Community Fixes from #general (AI)', 'Detects bug fixes shared in chat and sends 1-tap Save to Quick Fixes cards to staff'],
       ['quick_fix_pin', 'Auto-Pin Quick-Fix Cards', 'Pins posted Quick-Fix cards at top of thread'],
       ['ai_custom_quickfix', 'Auto-Pin AI-Invented Quick Fixes', 'OFF (safer): staff approve AI workarounds; ON: auto-pins with links stripped'],
       ['sticky_poll', 'Sticky Poll Bar (Me too / Notify / Devs)', 'Keeps interactive vote/notify bar at bottom of open threads'],
@@ -15712,6 +16033,7 @@ async function runTicketAiFirstResponder(channel, ticket, panel) {
     `LATEST DEV UPDATES & RELEASES:\n${truncate(devDigest || '(none)', 900)}\n\n` +
     'Give a friendly, concise 2–5 bullet AI first-response to help this user immediately using ONLY verified facts above. If the issue needs a human staff member or dev, say so clearly and ask for any 1–2 missing details (like app version, device, or screenshot) so staff can help faster. Never invent ETAs or fake fixes.';
 
+  const ticketTyping = startTypingLoop(channel, null, 'ticket-ai');
   try {
     const res = await analyzeWithFallback(
       `You are ${BOT_NAME}'s Ticket AI First-Responder for ${PROJECT_NAME}. Be warm, concise, accurate, and grounded strictly in the provided FAQs, Quick Fixes, and Dev Updates. Reply in clean Discord Markdown (no JSON).`,
@@ -15743,6 +16065,8 @@ async function runTicketAiFirstResponder(channel, ticket, panel) {
     }
   } catch (e) {
     console.warn(new Date().toISOString(), `[TICKET AI WARN] ${e.message}`);
+  } finally {
+    ticketTyping.stop();
   }
   return false;
 }
@@ -18541,6 +18865,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await handleQuickFixButton(interaction);
         } else if (cid.startsWith('qf_ai_approve:') || cid.startsWith('qf_ai_reject:')) {
           await handleAiQuickFixApprovalButton(interaction);
+        } else if (cid.startsWith('cfl_approve:') || cid.startsWith('cfl_edit:') || cid.startsWith('cfl_reject:')) {
+          await handleChatFixLearnButton(interaction);
         } else if (cid.startsWith('cfix_yes:') || cid.startsWith('cfix_no:') || cid.startsWith('cfix_dismiss:') || cid.startsWith('cfix_lib_skip:')) {
           await handleCommunityFixButton(interaction);
         } else if (cid.startsWith('nl_act:')) {
@@ -19097,6 +19423,112 @@ function canUsePublicCommand(interaction) {
 // ---------------------------------------------------------------------------
 // Interactive /help Command Guide (Overview, Category Dropdown & Per-Command Details)
 // ---------------------------------------------------------------------------
+async function handleChatFixLearnButton(interaction) {
+  if (!isStaffMember(interaction.memberPermissions, interaction.member, interaction.guildId)) {
+    return interaction.reply({ content: '🔒 Staff only.', flags: MessageFlags.Ephemeral });
+  }
+  const [prefix, learnId] = String(interaction.customId || '').split(':');
+  const entry = learnId ? pendingChatLearnedFixes.get(learnId) : null;
+  if (!entry || String(entry.guildId) !== String(interaction.guildId)) {
+    return interaction.reply({ content: '⏳ That learned-fix prompt expired or was already handled.', flags: MessageFlags.Ephemeral });
+  }
+
+  if (prefix === 'cfl_reject') {
+    pendingChatLearnedFixes.delete(learnId);
+    const emb = EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder())
+      .setColor(0x95a5a6)
+      .setFooter({ text: `Ignored by ${interaction.user.tag}` });
+    return interaction.update({ embeds: [emb], components: [] });
+  }
+
+  const suggestedId =
+    entry.bugTitle
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 28) || `fix_${Date.now().toString(36).slice(-5)}`;
+
+  if (prefix === 'cfl_edit') {
+    pendingChatLearnedFixes.delete(learnId);
+    const modal = new ModalBuilder()
+      .setCustomId('qf_modal:add')
+      .setTitle('Edit & Save Learned Quick Fix');
+    const idIn = new TextInputBuilder()
+      .setCustomId('qf_id')
+      .setLabel('Short ID (lowercase, e.g. login_loop)')
+      .setValue(suggestedId)
+      .setStyle(TextInputStyle.Short)
+      .setMaxLength(32)
+      .setRequired(true);
+    const titleIn = new TextInputBuilder()
+      .setCustomId('qf_title')
+      .setLabel('Bug / Quick Fix Title')
+      .setValue(truncate(entry.bugTitle, 115))
+      .setStyle(TextInputStyle.Short)
+      .setMaxLength(120)
+      .setRequired(true);
+    const kwIn = new TextInputBuilder()
+      .setCustomId('qf_keywords')
+      .setLabel('Topic Hints for AI (optional)')
+      .setValue(truncate(entry.topics || '', 380))
+      .setStyle(TextInputStyle.Short)
+      .setMaxLength(400)
+      .setRequired(false);
+    const stepsIn = new TextInputBuilder()
+      .setCustomId('qf_steps')
+      .setLabel('Fix Steps')
+      .setValue(truncate(entry.steps, 1750))
+      .setStyle(TextInputStyle.Paragraph)
+      .setMaxLength(1800)
+      .setRequired(true);
+    modal.addComponents(
+      new ActionRowBuilder().addComponents(idIn),
+      new ActionRowBuilder().addComponents(titleIn),
+      new ActionRowBuilder().addComponents(kwIn),
+      new ActionRowBuilder().addComponents(stepsIn)
+    );
+    return interaction.showModal(modal);
+  }
+
+  // cfl_approve: Save directly into quick_fixes SQLite table!
+  pendingChatLearnedFixes.delete(learnId);
+  await interaction.deferUpdate();
+  const parsedGroups = entry.topics ? parseFaqKeywordSpec(entry.topics) : [];
+  let savedId = suggestedId;
+  try {
+    const exists = dbGetQuickFixById(entry.guildId, savedId);
+    if (exists) savedId = `${suggestedId.slice(0, 24)}_${crypto.randomBytes(2).toString('hex')}`;
+    db.prepare(
+      `INSERT INTO quick_fixes (id, guild_id, title, steps, match_groups_json, enabled, uses_count, worked_count, failed_count, created_by, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, 1, 0, 0, 0, ?, ?)`
+    ).run(
+      savedId,
+      entry.guildId,
+      entry.bugTitle,
+      entry.steps,
+      JSON.stringify(parsedGroups),
+      `${interaction.user.tag} (from ${entry.authorName})`,
+      Date.now()
+    );
+    addAuditLog(
+      entry.guildId,
+      'config',
+      interaction.user.tag,
+      `quickfix:${savedId}`,
+      '',
+      entry.bugTitle,
+      `Saved community fix learned from #general (${entry.authorName})`
+    );
+    const doneEmb = EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder())
+      .setColor(0x2ecc71)
+      .setFooter({ text: `✅ Saved as Quick Fix "${savedId}" by ${interaction.user.tag} — active in #general & #bug-reports!` });
+    await interaction.editReply({ embeds: [doneEmb], components: [] }).catch(() => {});
+  } catch (e) {
+    recordError('handleChatFixLearnButton', e);
+    await interaction.followUp({ content: `❌ Failed saving Quick Fix: ${e.message}`, flags: MessageFlags.Ephemeral }).catch(() => {});
+  }
+}
+
 async function handleAiQuickFixApprovalButton(interaction) {
   if (!isStaffMember(interaction.memberPermissions, interaction.member, interaction.guildId)) {
     return interaction.reply({ content: '🔒 Staff only.', flags: MessageFlags.Ephemeral });
@@ -28842,6 +29274,7 @@ function isNonQaBotWidgetMessage(botMsg) {
         cid.startsWith('tag_confirm:') ||
         cid.startsWith('qf_') ||
         cid.startsWith('cfix_') ||
+        cid.startsWith('cfl_') ||
         cid.startsWith('nl_act:') ||
         cid.startsWith('gh_issue:') ||
         cid.startsWith('gh_sync:')
@@ -29912,7 +30345,8 @@ async function handleOpThreadMention(message) {
     return true;
   }
 
-  thread.sendTyping().catch(() => {});
+  const opTyping = startTypingLoop(thread, null, 'op-mention');
+  try {
   const { records } = await fetchThreadMessages(thread, null, { includeSelfBot: true, maxMessages: 12 }).catch(() => ({ records: [] }));
   const shortTx = trimMiddle(buildTranscript(records), 3200);
   const prompt =
@@ -29952,6 +30386,9 @@ async function handleOpThreadMention(message) {
       })
       .catch(() => {});
   }
+  } finally {
+    opTyping.stop();
+  }
   return true;
 }
 
@@ -29990,6 +30427,9 @@ async function handleMentionMessage(message) {
     return;
   }
 
+  // Start typing IMMEDIATELY so staff see live typing inside bot-created threads & during NL command routing!
+  let activeTyping = startTypingLoop(message.channel, null, '@mention');
+  try {
   // Unified Multilingual Fast-AI Command & Q&A Lane Router (1 fast call — zero word-matching pre-filters!)
   let precomputedQaLane = null;
   if (question) {
@@ -30118,11 +30558,9 @@ async function handleMentionMessage(message) {
   };
   activeJobs.set(targetChannel.id, job);
 
-  targetChannel.sendTyping().catch(() => {});
-  const typingTimer = setInterval(() => {
-    if (!signal.aborted) targetChannel.sendTyping().catch(() => {});
-  }, 8000);
-  typingTimer.unref();
+  // If we created a brand-new Q&A thread, hand off the typing indicator to the new thread & bind to abort signal
+  activeTyping.stop();
+  activeTyping = startTypingLoop(targetChannel, signal, '@mention-qa');
 
   try {
     const isForumPost = Boolean(inExistingThread && currentTagInfo && currentTagInfo.isForumPost);
@@ -30357,10 +30795,13 @@ ${refText}`;
       await targetChannel.send({ content: msg }).catch(() => {});
     }
   } finally {
-    clearInterval(typingTimer);
+    activeTyping.stop();
     if (activeJobs.get(targetChannel.id) === job) {
       activeJobs.delete(targetChannel.id);
     }
+  }
+  } finally {
+    activeTyping.stop();
   }
 }
 
@@ -30674,11 +31115,7 @@ async function runAutoSummaryForThread(thread, actorLabel = 'bot (auto-summary)'
   };
   activeJobs.set(thread.id, job);
 
-  thread.sendTyping().catch(() => {});
-  const typingTimer = setInterval(() => {
-    if (!signal.aborted) thread.sendTyping().catch(() => {});
-  }, 8000);
-  typingTimer.unref();
+  const autoTyping = startTypingLoop(thread, signal, 'auto-summary');
 
   try {
     const report = await generateThreadAnalysisReport(thread, mode, 'auto', signal, {
@@ -30753,7 +31190,7 @@ async function runAutoSummaryForThread(thread, actorLabel = 'bot (auto-summary)'
     recordError('auto bug summary', e);
     return false;
   } finally {
-    clearInterval(typingTimer);
+    autoTyping.stop();
     if (activeJobs.get(thread.id) === job) activeJobs.delete(thread.id);
   }
 }
