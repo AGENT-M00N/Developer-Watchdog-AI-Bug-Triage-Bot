@@ -1,5 +1,16 @@
 # Changelog
 
+## v12.32.1 (2026-12-31)
+
+- **GitHub Repository Validation & Path
+ Encoding:** Added rigorous repository name validation and path encoding via `resolveTrackedRepo` and `encodeGithubRepoPath` to prevent tainted input across GitHub API calls, issue mirroring, release polling, pull request triage, and webhook handlers.
+- **Robust HTML-to-Plain-Text Parsing & Entity Decoding:** Replaced fragile regex HTML filters with a robust state-machine HTML tokenizer and a single-pass basic entity decoder (`decodeBasicHtmlEntitiesSinglePass`) inside `stripHtmlToPlainText` to improve reliability and prevent ReDoS vulnerabilities.
+- **Pinned-IP Public Document Fetching:** Introduced `fetchPublicDocWithPinnedIp` to resolve and pin IP addresses when validating and fetching external documentation URLs, hardening against server-side request forgery (SSRF).
+- **External Document Sync Refactoring:** Split external document syncing into dedicated URL initialization and ID-based fetching/syncing methods (`syncExternalDocUrl` and `syncExternalDocById`), improving error handling and database record maintenance.
+- **External Doc URL Security Restrictions:** Strengthened `validatePublicDocUrl` to strictly require HTTPS, forbid embedded credentials or non-standard ports, and block private, local, or raw IP hostnames.
+- **HTML Comment Stripping Utility:** Implemented a dedicated `stripHtmlComments` helper function to safely clean up HTML comments in GitHub discussion comments and related text processing.
+- **Webhook Sanitization & Tracking:** Enhanced `handleGithubWebhookRequest` to sanitize tracked repository names using `resolveTrackedRepo` and properly validate event payloads against allowlisted repositories.
+
 ## v12.32.0 (2026-12-31)
 
 - Updated `index.js` to **v12.32.0** (from v12.31.2).

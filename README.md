@@ -3,7 +3,7 @@
 </p>
 
 <!-- AUTO:VERSION:START -->
-# DevHelper (`v12.32.0`)
+# DevHelper (`v12.32.1`)
 <!-- AUTO:VERSION:END -->
 
 ![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?logo=node.js&logoColor=white)
@@ -20,11 +20,16 @@ Runs as a single zero-infrastructure Node.js file using Node 24's built-in `node
 ---
 
 <!-- AUTO:LATEST_CHANGES:START -->
-### What's New in `v12.32.0` (2026-12-31)
+### What's New in `v12.32.1` (2026-12-31)
 
-- Updated `index.js` to **v12.32.0** (from v12.31.2).
-- Added / refactored core helpers: `renderPlaygroundTab()`, `runPlaygroundTest()`, `dismissCoverageGap()`, `promoteCoverageGap()`, `renderIntegrationsTab()`, `addExternalDoc()`, `syncExternalDoc()`, `deleteExternalDoc()`.
-- Now tracking **35** slash commands, **5** message apps, and **41** live toggles.
+- **GitHub Repository Validation & Path
+ Encoding:** Added rigorous repository name validation and path encoding via `resolveTrackedRepo` and `encodeGithubRepoPath` to prevent tainted input across GitHub API calls, issue mirroring, release polling, pull request triage, and webhook handlers.
+- **Robust HTML-to-Plain-Text Parsing & Entity Decoding:** Replaced fragile regex HTML filters with a robust state-machine HTML tokenizer and a single-pass basic entity decoder (`decodeBasicHtmlEntitiesSinglePass`) inside `stripHtmlToPlainText` to improve reliability and prevent ReDoS vulnerabilities.
+- **Pinned-IP Public Document Fetching:** Introduced `fetchPublicDocWithPinnedIp` to resolve and pin IP addresses when validating and fetching external documentation URLs, hardening against server-side request forgery (SSRF).
+- **External Document Sync Refactoring:** Split external document syncing into dedicated URL initialization and ID-based fetching/syncing methods (`syncExternalDocUrl` and `syncExternalDocById`), improving error handling and database record maintenance.
+- **External Doc URL Security Restrictions:** Strengthened `validatePublicDocUrl` to strictly require HTTPS, forbid embedded credentials or non-standard ports, and block private, local, or raw IP hostnames.
+- **HTML Comment Stripping Utility:** Implemented a dedicated `stripHtmlComments` helper function to safely clean up HTML comments in GitHub discussion comments and related text processing.
+- **Webhook Sanitization & Tracking:** Enhanced `handleGithubWebhookRequest` to sanitize tracked repository names using `resolveTrackedRepo` and properly validate event payloads against allowlisted repositories.
 <!-- AUTO:LATEST_CHANGES:END -->
 
 ---
