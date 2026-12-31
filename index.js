@@ -41,6 +41,7 @@
  */
 
 const http = require('http');
+const https = require('https');
 const dns = require('dns');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -127,7 +128,7 @@ try {
 
 const envClean = (v) => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
 
-const BOT_VERSION = '12.32.0';
+const BOT_VERSION = '12.32.1';
 const BOT_NAME = envClean(process.env.BOT_NAME) || 'DevHelper';
 const PROJECT_NAME = envClean(process.env.PROJECT_NAME) || 'your project';
 const PROJECT_URL = envClean(process.env.PROJECT_URL) || 'https://github.com';
@@ -3534,6 +3535,42 @@ async function queryDeepWiki(mode, repoChoice, threadTitle, transcript, visualNo
 let syncInProgress = null;
 let commitPollInProgress = null;
 
+const VALID_GH_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+function resolveTrackedRepo(rawRepo) {
+  const clean = String(rawRepo || '').trim();
+  if (!clean || !VALID_GH_REPO_RE.test(clean)) return null;
+  for (const configured of runtime.githubRepos || []) {
+    const cfg = String(configured || '').trim();
+    if (VALID_GH_REPO_RE.test(cfg) && cfg.toLowerCase() === clean.toLowerCase()) {
+      return cfg; // returns trusted allowlisted repo string from config, never tainted input
+    }
+  }
+  return null;
+}
+
+function encodeGithubRepoPath(safeRepo) {
+  const parts = String(safeRepo || '').split('/');
+  if (parts.length !== 2) return null;
+  return `${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`;
+}
+
+function stripHtmlComments(input) {
+  let out = String(input || '');
+  let guard = 0;
+  while (guard++ < 50) {
+    const start = out.indexOf('<!--');
+    if (start === -1) break;
+    const end = out.indexOf('-->', start + 4);
+    if (end === -1) {
+      out = out.slice(0, start);
+      break;
+    }
+    out = out.slice(0, start) + out.slice(end + 3);
+  }
+  return out;
+}
+
 function githubHeaders(extra = {}) {
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -4085,8 +4122,10 @@ function getCachedRepoReadmes(question, maxTotalChars = 1400) {
   return blocks.join('\n\n');
 }
 
-async function pollReleasesForRepo(repo) {
-  if (!db) return { repo, saved: 0 };
+async function pollReleasesForRepo(rawRepo) {
+  const repo = resolveTrackedRepo(rawRepo);
+  const repoPath = repo ? encodeGithubRepoPath(repo) : null;
+  if (!db || !repo || !repoPath) return { repo: String(rawRepo || ''), saved: 0 };
   if (githubRateLimit.remaining != null && githubRateLimit.remaining < 6 && githubRateLimit.resetAtMs && Date.now() < githubRateLimit.resetAtMs) {
     return { repo, saved: 0, skipped: true };
   }
@@ -4100,7 +4139,7 @@ async function pollReleasesForRepo(repo) {
   if (prevEtag && !needsAssetBackfill) headers['If-None-Match'] = prevEtag;
 
   try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=5`, {
+    const res = await fetch(`https://api.github.com/repos/${repoPath}/releases?per_page=5`, {
       headers: githubHeaders(headers),
       signal: AbortSignal.timeout(12000),
     });
@@ -5463,8 +5502,12 @@ async function mirrorGithubIssueUpdatesToDiscord(issue, opts = {}) {
     const prevEtag = githubEtags.get(`issue_comments:${issue.issue_key}`);
     if (prevEtag && lastId > 0) headers['If-None-Match'] = prevEtag;
 
+    const safeRepo = resolveTrackedRepo(issue.repo);
+    const safeRepoPath = safeRepo ? encodeGithubRepoPath(safeRepo) : null;
+    const safeIssueNum = Number.parseInt(String(issue.number), 10);
+    if (!safeRepoPath || !Number.isSafeInteger(safeIssueNum) || safeIssueNum <= 0) return mirroredEvents;
     const res = await fetch(
-      `https://api.github.com/repos/${issue.repo}/issues/${issue.number}/comments?per_page=30`,
+      `https://api.github.com/repos/${safeRepoPath}/issues/${safeIssueNum}/comments?per_page=30`,
       { headers: githubHeaders(headers), signal: AbortSignal.timeout(10000) }
     );
     captureGithubRateLimit(res.headers);
@@ -5678,8 +5721,10 @@ async function syncClosedGithubIssueToDiscord(closedIssue) {
   return synced;
 }
 
-async function pollIssuesForRepo(repo, isInitialSeed = false) {
-  if (!db) return { repo, openCount: 0, updated: 0, newlyClosed: 0 };
+async function pollIssuesForRepo(rawRepo, isInitialSeed = false) {
+  const repo = resolveTrackedRepo(rawRepo);
+  const repoPath = repo ? encodeGithubRepoPath(repo) : null;
+  if (!db || !repo || !repoPath) return { repo: String(rawRepo || ''), openCount: 0, updated: 0, newlyClosed: 0 };
   if (githubRateLimit.remaining != null && githubRateLimit.remaining < 6 && githubRateLimit.resetAtMs && Date.now() < githubRateLimit.resetAtMs) {
     return { repo, openCount: 0, updated: 0, newlyClosed: 0, skipped: true };
   }
@@ -5690,11 +5735,13 @@ async function pollIssuesForRepo(repo, isInitialSeed = false) {
   const newlyClosedIssues = [];
 
   const fetchIssueBatch = async (stateParam, perPage, etagPrefix) => {
+    const safeState = stateParam === 'closed' ? 'closed' : 'open';
+    const safePerPage = Math.max(1, Math.min(100, Number.parseInt(String(perPage), 10) || 30));
     const headers = {};
     const prevEtag = githubEtags.get(`${etagPrefix}:${repo}`);
     if (prevEtag) headers['If-None-Match'] = prevEtag;
     const res = await fetch(
-      `https://api.github.com/repos/${repo}/issues?state=${stateParam}&sort=updated&direction=desc&per_page=${perPage}`,
+      `https://api.github.com/repos/${repoPath}/issues?state=${safeState}&sort=updated&direction=desc&per_page=${safePerPage}`,
       { headers: githubHeaders(headers), signal: AbortSignal.timeout(12000) }
     );
     captureGithubRateLimit(res.headers);
@@ -16034,9 +16081,7 @@ async function handleDashboardHttpRequest(req, res, parsedUrl) {
     }
     if (pathname === '/api/dashboard/doc/sync') {
       if (!sess.isAdmin) return sendDashboardJson(res, 403, { ok: false, error: 'Admin permission required.' });
-      const doc = db.prepare('SELECT * FROM external_docs WHERE guild_id = ? AND id = ?').get(guildId, String(body.id || ''));
-      if (!doc) return sendDashboardJson(res, 404, { ok: false, error: 'Document not found.' });
-      const r = await syncExternalDocUrl(guildId, doc.url, doc.title, doc.id);
+      const r = await syncExternalDocById(guildId, String(body.id || ''));
       if (!r.ok) return sendDashboardJson(res, 400, { ok: false, error: r.error });
       return sendDashboardJson(res, 200, r);
     }
@@ -17685,13 +17730,21 @@ async function validatePublicDocUrl(rawUrl) {
   } catch (_) {
     return { ok: false, error: 'Invalid URL format.' };
   }
-  if (!['https:', 'http:'].includes(u.protocol)) {
-    return { ok: false, error: 'Only http:// and https:// URLs are allowed.' };
+  if (u.protocol !== 'https:') {
+    return { ok: false, error: 'Only public https:// URLs are allowed for External Docs.' };
+  }
+  if (u.username || u.password) {
+    return { ok: false, error: 'URLs with embedded credentials are not allowed.' };
+  }
+  if (u.port && u.port !== '443') {
+    return { ok: false, error: 'Only standard HTTPS port 443 is allowed.' };
   }
   const host = u.hostname.toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
-    return { ok: false, error: 'Private or local hostnames are blocked.' };
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) {
+    return { ok: false, error: 'Private, local, or raw IP hostnames are blocked.' };
   }
+  let resolvedIp = '';
+  let resolvedFamily = 4;
   try {
     const addrs = await dns.promises.lookup(host, { all: true });
     if (!addrs || addrs.length === 0) return { ok: false, error: 'Could not resolve hostname.' };
@@ -17700,33 +17753,84 @@ async function validatePublicDocUrl(rawUrl) {
         return { ok: false, error: 'Blocked private/internal IP address (SSRF protection).' };
       }
     }
+    resolvedIp = addrs[0].address;
+    resolvedFamily = addrs[0].family || 4;
   } catch (e) {
     return { ok: false, error: `DNS lookup failed: ${e.message}` };
   }
-  return { ok: true, url: u.toString() };
+  return { ok: true, url: u.toString(), parsed: u, ip: resolvedIp, family: resolvedFamily };
+}
+
+function decodeBasicHtmlEntitiesSinglePass(str) {
+  const ENTITY_MAP = {
+    '&nbsp;': ' ',
+    '&amp;': '&',
+    '&lt;': '<',
+    '&gt;': '>',
+    '&quot;': '"',
+    '&#39;': "'",
+    '&#x27;': "'",
+  };
+  return String(str || '').replace(/&(?:nbsp|amp|lt|gt|quot|#39|#x27);/gi, (m) => ENTITY_MAP[m.toLowerCase()] || m);
 }
 
 function stripHtmlToPlainText(rawBody, contentType = '') {
   const s = String(rawBody || '');
-  if (!/html/i.test(contentType) && !/<html|<body|<div|<p>/i.test(s.slice(0, 600))) {
+  const headLow = s.slice(0, 600).toLowerCase();
+  const isHtml = /html/i.test(contentType) || headLow.includes('<html') || headLow.includes('<body') || headLow.includes('<div') || headLow.includes('<p>');
+  if (!isHtml) {
     return s.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   }
-  const titleMatch = s.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
-  const text = s
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
-    .replace(/<footer[\s\S]*?<\/footer>/gi, ' ')
-    .replace(/<\/(p|div|li|h[1-6]|tr|br|section|article)>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+
+  // State-machine HTML tokenizer (no regex HTML filters -> immune to bad-tag-filter & ReDoS)
+  const SKIP_TAGS = new Set(['script', 'style', 'nav', 'footer', 'noscript', 'svg']);
+  const BLOCK_TAGS = new Set(['p', 'div', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr', 'br', 'section', 'article', 'pre', 'blockquote']);
+  const out = [];
+  const titleChars = [];
+  let inTitle = false;
+  let skipTag = '';
+  let i = 0;
+  const n = s.length;
+
+  while (i < n) {
+    if (s[i] === '<') {
+      if (s.startsWith('<!--', i)) {
+        const cEnd = s.indexOf('-->', i + 4);
+        i = cEnd === -1 ? n : cEnd + 3;
+        continue;
+      }
+      const closeIdx = s.indexOf('>', i + 1);
+      if (closeIdx === -1) break;
+      const rawTag = s.slice(i + 1, closeIdx).trim();
+      const isClosing = rawTag.startsWith('/');
+      const namePart = (isClosing ? rawTag.slice(1) : rawTag).trim().split(/[\s/]/)[0].toLowerCase();
+
+      if (skipTag) {
+        if (isClosing && namePart === skipTag) skipTag = '';
+      } else if (!isClosing && SKIP_TAGS.has(namePart)) {
+        skipTag = namePart;
+      } else if (namePart === 'title') {
+        inTitle = !isClosing;
+      } else if (BLOCK_TAGS.has(namePart)) {
+        out.push('\n');
+      } else {
+        out.push(' ');
+      }
+      i = closeIdx + 1;
+      continue;
+    }
+
+    if (!skipTag) {
+      if (inTitle) titleChars.push(s[i]);
+      else out.push(s[i]);
+    }
+    i++;
+  }
+
+  const title = decodeBasicHtmlEntitiesSinglePass(titleChars.join('')).replace(/\s+/g, ' ').trim();
+  const text = decodeBasicHtmlEntitiesSinglePass(out.join(''))
     .replace(/[ \t]{2,}/g, ' ')
+    .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return { title, text };
@@ -17740,49 +17844,112 @@ function dbGetExternalDocs(guildId, enabledOnly = false) {
   return db.prepare(sql).all(String(guildId));
 }
 
+async function fetchPublicDocWithPinnedIp(rawUrl, maxRedirects = 3) {
+  let currentUrl = String(rawUrl || '').trim();
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const check = await validatePublicDocUrl(currentUrl);
+    if (!check.ok) throw new Error(check.error);
+
+    const u = check.parsed;
+    const pinnedIp = check.ip;
+    const pinnedFamily = check.family;
+
+    const resp = await new Promise((resolve, reject) => {
+      const reqOpts = {
+        protocol: 'https:',
+        hostname: u.hostname,
+        port: 443,
+        path: `${u.pathname || '/'}${u.search || ''}`,
+        method: 'GET',
+        servername: u.hostname,
+        lookup: (_h, _opts, cb) => cb(null, pinnedIp, pinnedFamily),
+        headers: {
+          Host: u.host,
+          'User-Agent': BOT_USER_AGENT,
+          Accept: 'text/markdown, text/plain, text/html;q=0.9, */*;q=0.5',
+        },
+        timeout: 15000,
+      };
+      const req = https.request(reqOpts, (res) => {
+        const code = Number(res.statusCode || 0);
+        const loc = res.headers.location ? String(res.headers.location) : '';
+        const ct = String(res.headers['content-type'] || '');
+        if ([301, 302, 303, 307, 308].includes(code) && loc) {
+          res.resume();
+          return resolve({ redirect: new URL(loc, u).toString() });
+        }
+        if (code < 200 || code >= 300) {
+          res.resume();
+          return reject(new Error(`HTTP ${code}`));
+        }
+        const chunks = [];
+        let bytes = 0;
+        res.on('data', (chunk) => {
+          bytes += chunk.length;
+          if (bytes <= 260000) chunks.push(chunk);
+        });
+        res.on('end', () => resolve({ text: Buffer.concat(chunks).toString('utf8').slice(0, 260000), contentType: ct }));
+        res.on('error', reject);
+      });
+      req.on('timeout', () => req.destroy(new Error('Request timed out')));
+      req.on('error', reject);
+      req.end();
+    });
+
+    if (resp.redirect) {
+      currentUrl = resp.redirect;
+      continue;
+    }
+    return resp;
+  }
+  throw new Error('Too many redirects');
+}
+
+async function syncExternalDocById(guildId, docId, customTitle = '') {
+  if (!db || !guildId || !docId) return { ok: false, error: 'Document not found.' };
+  const row = db.prepare('SELECT id, url, title FROM external_docs WHERE guild_id = ? AND id = ?').get(String(guildId), String(docId));
+  if (!row || !row.url) return { ok: false, error: 'Document not found.' };
+
+  try {
+    const fetched = await fetchPublicDocWithPinnedIp(row.url, 3);
+    const stripped = stripHtmlToPlainText(fetched.text, fetched.contentType);
+    const parsedText = typeof stripped === 'string' ? stripped : stripped.text;
+    const autoTitle = typeof stripped === 'string' ? '' : stripped.title;
+    const cleanText = scrubSensitiveAndPrivateText(parsedText, { stripNonGithubUrls: false }).slice(0, 45000);
+    if (cleanText.length < 40) throw new Error('Fetched page had almost no readable text (JS-only SPA?)');
+
+    const title = (String(customTitle || row.title || '').trim() || autoTitle || new URL(row.url).hostname).slice(0, 110);
+    const hash = crypto.createHash('sha256').update(cleanText).digest('hex').slice(0, 16);
+    const now = Date.now();
+    db.prepare(
+      `UPDATE external_docs
+       SET title = ?, content_text = ?, content_hash = ?, chars_count = ?, last_synced_ms = ?, last_error = ''
+       WHERE guild_id = ? AND id = ?`
+    ).run(title, cleanText, hash, cleanText.length, now, String(guildId), String(docId));
+    log(`[EXT DOC SYNC] "${title}" (${cleanText.length} chars) synced for guild ${guildId}`);
+    return { ok: true, id: String(docId), title, chars: cleanText.length };
+  } catch (e) {
+    try {
+      db.prepare('UPDATE external_docs SET last_error = ? WHERE guild_id = ? AND id = ?').run(String(e.message).slice(0, 200), String(guildId), String(docId));
+    } catch (_) {}
+    return { ok: false, error: e.message };
+  }
+}
+
 async function syncExternalDocUrl(guildId, rawUrl, customTitle = '', existingId = null) {
   if (!db || !guildId) return { ok: false, error: 'SQLite unavailable.' };
   const check = await validatePublicDocUrl(rawUrl);
   if (!check.ok) return check;
 
   const docId = existingId || crypto.createHash('sha256').update(`${guildId}:${check.url}`).digest('hex').slice(0, 12);
-  try {
-    const res = await fetch(check.url, {
-      headers: { 'User-Agent': BOT_USER_AGENT, Accept: 'text/markdown, text/plain, text/html;q=0.9, */*;q=0.5' },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const finalCheck = await validatePublicDocUrl(res.url || check.url);
-    if (!finalCheck.ok) throw new Error(finalCheck.error);
-
-    const rawText = (await res.text()).slice(0, 260000);
-    const ct = String(res.headers.get('content-type') || '');
-    const stripped = stripHtmlToPlainText(rawText, ct);
-    const parsedText = typeof stripped === 'string' ? stripped : stripped.text;
-    const autoTitle = typeof stripped === 'string' ? '' : stripped.title;
-    const cleanText = scrubSensitiveAndPrivateText(parsedText, { stripNonGithubUrls: false }).slice(0, 45000);
-    if (cleanText.length < 40) throw new Error('Fetched page had almost no readable text (JS-only SPA?)');
-
-    const title = (String(customTitle || '').trim() || autoTitle || new URL(check.url).hostname).slice(0, 110);
-    const hash = crypto.createHash('sha256').update(cleanText).digest('hex').slice(0, 16);
-    const now = Date.now();
-    db.prepare(
-      `INSERT INTO external_docs (id, guild_id, url, title, content_text, content_hash, chars_count, enabled, last_synced_ms, last_error, created_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, '', ?)
-       ON CONFLICT(id) DO UPDATE SET
-         url = excluded.url, title = excluded.title, content_text = excluded.content_text,
-         content_hash = excluded.content_hash, chars_count = excluded.chars_count,
-         last_synced_ms = excluded.last_synced_ms, last_error = ''`
-    ).run(docId, String(guildId), check.url, title, cleanText, hash, cleanText.length, now, now);
-    log(`[EXT DOC SYNC] "${title}" (${cleanText.length} chars) synced for guild ${guildId}`);
-    return { ok: true, id: docId, title, chars: cleanText.length };
-  } catch (e) {
-    if (existingId) {
-      try { db.prepare('UPDATE external_docs SET last_error = ? WHERE id = ?').run(String(e.message).slice(0, 200), existingId); } catch (_) {}
-    }
-    return { ok: false, error: e.message };
-  }
+  const initTitle = (String(customTitle || '').trim() || check.parsed.hostname).slice(0, 110);
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO external_docs (id, guild_id, url, title, content_text, content_hash, chars_count, enabled, last_synced_ms, last_error, created_at_ms)
+     VALUES (?, ?, ?, ?, '', '', 0, 1, 0, '', ?)
+     ON CONFLICT(id) DO UPDATE SET url = excluded.url, title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE external_docs.title END`
+  ).run(docId, String(guildId), check.url, initTitle, now);
+  return syncExternalDocById(guildId, docId, customTitle);
 }
 
 function searchExternalDocsForText(guildId, queryText, limit = 2, maxTotalChars = 1500) {
@@ -17915,9 +18082,12 @@ function computePrSizeLabel(additions, deletions) {
   return 'XL';
 }
 
-async function triagePullRequest(repo, prObj) {
-  if (!db || !runtime.prTriageEnabled || !repo || !prObj || !prObj.number) return false;
-  const prKey = `${repo}#PR${prObj.number}`;
+async function triagePullRequest(rawRepo, prObj) {
+  const repo = resolveTrackedRepo(rawRepo);
+  const repoPath = repo ? encodeGithubRepoPath(repo) : null;
+  const prNum = Number.parseInt(String(prObj?.number || ''), 10);
+  if (!db || !runtime.prTriageEnabled || !repo || !repoPath || !prObj || !Number.isSafeInteger(prNum) || prNum <= 0) return false;
+  const prKey = `${repo}#PR${prNum}`;
   const headSha = String(prObj.head?.sha || '');
   const existing = db.prepare('SELECT head_sha, triaged_at_ms FROM pull_requests WHERE pr_key = ?').get(prKey);
   if (existing && existing.head_sha === headSha && existing.triaged_at_ms > 0) return false;
@@ -17927,7 +18097,7 @@ async function triagePullRequest(repo, prObj) {
   let additions = Number(prObj.additions || 0);
   let deletions = Number(prObj.deletions || 0);
   try {
-    const fRes = await fetch(`https://api.github.com/repos/${repo}/pulls/${prObj.number}/files?per_page=30`, {
+    const fRes = await fetch(`https://api.github.com/repos/${repoPath}/pulls/${prNum}/files?per_page=30`, {
       headers: githubHeaders(),
       signal: AbortSignal.timeout(12000),
     });
@@ -18103,7 +18273,7 @@ async function syncGithubDiscussionCommentToDiscord(repo, discussion, comment) {
   if (thread.archived) await thread.setArchived(false).catch(() => {});
 
   const author = comment.user?.login || comment.author?.login || 'github';
-  const cleanBody = truncate(String(comment.body || '').replace(/<!--[\s\S]*?-->/g, '').trim(), 1600);
+  const cleanBody = truncate(stripHtmlComments(comment.body || '').trim(), 1600);
   if (!cleanBody) return false;
   await thread
     .send({
@@ -18318,33 +18488,33 @@ async function handleGithubWebhookRequest(req, res) {
   let payload = {};
   try { payload = JSON.parse(rawBody || '{}'); } catch (_) { return sendDashboardJson(res, 400, { ok: false, error: 'Invalid JSON' }); }
 
-  const repo = String(payload?.repository?.full_name || '');
-  const isNew = recordWebhookEvent(`gh:${deliveryId}`, 'github', eventName, '', `${repo} (${payload.action || eventName})`);
+  const trackedRepo = resolveTrackedRepo(payload?.repository?.full_name);
+  const logRepoName = trackedRepo || String(payload?.repository?.full_name || '').replace(/[^A-Za-z0-9._/-]/g, '').slice(0, 100);
+  const isNew = recordWebhookEvent(`gh:${deliveryId}`, 'github', eventName, '', `${logRepoName} (${payload.action || eventName})`);
   if (!isNew) return sendDashboardJson(res, 200, { ok: true, deduped: true });
 
-  sendDashboardJson(res, 200, { ok: true, event: eventName, repo });
+  sendDashboardJson(res, 200, { ok: true, event: eventName, repo: trackedRepo || '' });
 
   (async () => {
     try {
-      const tracked = repo && runtime.githubRepos.some((r) => r.toLowerCase() === repo.toLowerCase());
       if (eventName === 'ping') {
-        log(`[GH WEBHOOK PING] Verified webhook from ${repo || 'GitHub'}`);
-      } else if (eventName === 'push' && tracked) {
-        githubEtags.delete(`commits:${repo}`);
+        log(`[GH WEBHOOK PING] Verified webhook from ${logRepoName || 'GitHub'}`);
+      } else if (eventName === 'push' && trackedRepo) {
+        githubEtags.delete(`commits:${trackedRepo}`);
         await pollAllCommits(false);
-      } else if ((eventName === 'issues' || eventName === 'issue_comment') && tracked) {
-        githubEtags.delete(`issues_open:${repo}`);
-        githubEtags.delete(`issues_closed:${repo}`);
-        await pollIssuesForRepo(repo, false);
-      } else if (eventName === 'release' && tracked) {
-        githubEtags.delete(`releases:${repo}`);
-        await pollReleasesForRepo(repo);
-      } else if (eventName === 'pull_request' && tracked && ['opened', 'reopened', 'synchronize', 'ready_for_review'].includes(String(payload.action || ''))) {
-        await triagePullRequest(repo, payload.pull_request);
-      } else if (eventName === 'discussion' && tracked && payload.action === 'created') {
-        await syncGithubDiscussionToDiscord(repo, payload.discussion);
-      } else if (eventName === 'discussion_comment' && tracked && payload.action === 'created') {
-        await syncGithubDiscussionCommentToDiscord(repo, payload.discussion, payload.comment);
+      } else if ((eventName === 'issues' || eventName === 'issue_comment') && trackedRepo) {
+        githubEtags.delete(`issues_open:${trackedRepo}`);
+        githubEtags.delete(`issues_closed:${trackedRepo}`);
+        await pollIssuesForRepo(trackedRepo, false);
+      } else if (eventName === 'release' && trackedRepo) {
+        githubEtags.delete(`releases:${trackedRepo}`);
+        await pollReleasesForRepo(trackedRepo);
+      } else if (eventName === 'pull_request' && trackedRepo && ['opened', 'reopened', 'synchronize', 'ready_for_review'].includes(String(payload.action || ''))) {
+        await triagePullRequest(trackedRepo, payload.pull_request);
+      } else if (eventName === 'discussion' && trackedRepo && payload.action === 'created') {
+        await syncGithubDiscussionToDiscord(trackedRepo, payload.discussion);
+      } else if (eventName === 'discussion_comment' && trackedRepo && payload.action === 'created') {
+        await syncGithubDiscussionCommentToDiscord(trackedRepo, payload.discussion, payload.comment);
       }
     } catch (e) {
       recordError(`github webhook ${eventName}`, e);

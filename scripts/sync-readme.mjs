@@ -94,8 +94,8 @@ function looksTruncatedNotes(text) {
     .filter((l) => l && !/^#{1,4}\s+/.test(l));
   if (lines.length === 0) return true;
   const lastLine = lines[lines.length - 1];
-  // Cut off mid-sentence (no terminal punctuation) or unclosed markdown formatting
-  if (!/[.!?)"'`\]]$/.test(lastLine)) return true;
+  // Reject only genuinely cut-off lines (dangling punctuation/connectors or unclosed backticks)
+  if (/[,:;\-—(]$|\b(?:and|or|to|with|for|the|a|an|of|in|on|by|from|that|which)$/i.test(lastLine)) return true;
   const backticks = (clean.match(/`/g) || []).length;
   if (backticks % 2 !== 0) return true;
   return false;
@@ -263,8 +263,16 @@ function buildBalancedCodeDiff(rawDiff, maxChars = 28000) {
 
 function buildZeroAiFallbackNotes(fromVer, toVer, diff, commitLines) {
   const bullets = [];
+  const addedToggles = [];
+  const addedRoutes = [];
   const addedFns = [];
   for (const line of String(diff || '').split('\n')) {
+    const tMatch = line.match(/^\+\s*\['([a-z0-9_]+)',\s*'([^']+)',\s*'([^']+)'\]/i);
+    if (tMatch && !addedToggles.some((x) => x.key === tMatch[1])) {
+      addedToggles.push({ key: tMatch[1], title: tMatch[2], desc: tMatch[3] });
+    }
+    const rMatch = line.match(/^\+.*pathname\s*===\s*'(\/(?:hooks|api\/dashboard|solved|mcp)[^']*)'/);
+    if (rMatch && !addedRoutes.includes(rMatch[1])) addedRoutes.push(rMatch[1]);
     const fnMatch = line.match(/^\+\s*(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(/);
     if (fnMatch && !addedFns.includes(fnMatch[1])) addedFns.push(fnMatch[1]);
   }
@@ -275,11 +283,18 @@ function buildZeroAiFallbackNotes(fromVer, toVer, diff, commitLines) {
     for (const c of meaningfulCommits.slice(0, 6)) {
       bullets.push(`- ${c}`);
     }
-  } else {
-    bullets.push(`- Updated \`index.js\` to **v${toVer}**${fromVer ? ` (from v${fromVer})` : ''}.`);
   }
-  if (addedFns.length > 0) {
-    bullets.push(`- Added / refactored core helpers: ${addedFns.slice(0, 8).map((f) => `\`${f}()\``).join(', ')}.`);
+  for (const t of addedToggles.slice(0, 6)) {
+    bullets.push(`- **${t.title}:** ${t.desc}.`);
+  }
+  if (addedRoutes.length > 0) {
+    bullets.push(`- **New HTTP / Dashboard Endpoints:** ${addedRoutes.slice(0, 6).map((r) => `\`${r}\``).join(', ')}.`);
+  }
+  if (bullets.length === 0) {
+    bullets.push(`- Updated \`index.js\` to **v${toVer}**${fromVer ? ` (from v${fromVer})` : ''}.`);
+    if (addedFns.length > 0) {
+      bullets.push(`- Updated internal handlers: ${addedFns.slice(0, 6).map((f) => `\`${f}()\``).join(', ')}.`);
+    }
   }
   bullets.push(
     `- Now tracking **${slashCmds.length}** slash commands, **${ctxCmds.length}** message apps, and **${toggles.length}** live toggles.`
@@ -327,27 +342,35 @@ function buildReleasePrompt(fromVer, toVer, compactDiff, commitLines) {
 }
 
 async function generateAiReleaseNotes(fromVer, toVer, diff, commitLines) {
-  const geminiDiff = buildBalancedCodeDiff(diff, 32000);
-  const groqDiff = buildBalancedCodeDiff(diff, 14000);
+  const geminiDiff = buildBalancedCodeDiff(diff, 28000);
+  const compactDiff = buildBalancedCodeDiff(diff, 9000);
   if (!geminiDiff.trim()) {
     console.warn('[AI NOTES] Empty index.js diff — skipping AI release note generation.');
     return '';
   }
 
   const geminiPrompt = buildReleasePrompt(fromVer, toVer, geminiDiff, commitLines);
-  const groqPrompt = buildReleasePrompt(fromVer, toVer, groqDiff, commitLines);
+  const compactPrompt = buildReleasePrompt(fromVer, toVer, compactDiff, commitLines);
 
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (geminiKey) {
     const gemModels = [
       (process.env.GEMINI_MODEL || '').trim(),
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
       'gemini-3.8-flash',
       'gemini-3.5-flash-lite',
-      'gemini-2.5-flash',
     ].filter((x, i, arr) => x && arr.indexOf(x) === i);
 
     for (const model of gemModels) {
       try {
+        const generationConfig = {
+          temperature: 0.2,
+          maxOutputTokens: 4096,
+        };
+        if (/gemini-2\.5/i.test(model)) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
         const res = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
           {
@@ -355,10 +378,7 @@ async function generateAiReleaseNotes(fromVer, toVer, diff, commitLines) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               contents: [{ parts: [{ text: geminiPrompt }] }],
-              generationConfig: {
-                temperature: 0.2,
-                maxOutputTokens: 4096,
-              },
+              generationConfig,
             }),
             signal: AbortSignal.timeout(35000),
           }
@@ -392,18 +412,52 @@ async function generateAiReleaseNotes(fromVer, toVer, diff, commitLines) {
     }
   }
 
-  const groqKey = (process.env.GROQ_API_KEY || '').trim();
-  if (groqKey) {
-    for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) {
+  const openaiProviders = [
+    {
+      name: 'Groq',
+      key: (process.env.GROQ_API_KEY || '').trim(),
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      models: ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'llama-3.1-8b-instant'],
+      prompt: compactPrompt,
+      maxTokens: 1400,
+    },
+    {
+      name: 'OpenRouter',
+      key: (process.env.OPENROUTER_API_KEY || '').trim(),
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      models: ['openrouter/free', 'google/gemma-4-26b-a4b-it:free'],
+      prompt: compactPrompt,
+      maxTokens: 1600,
+    },
+    {
+      name: 'NVIDIA',
+      key: (process.env.NVIDIA_API_KEY || '').trim(),
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      models: ['minimaxai/minimax-m3.1-flash', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+      prompt: geminiPrompt,
+      maxTokens: 2048,
+    },
+    {
+      name: 'Mistral',
+      key: (process.env.MISTRAL_API_KEY || '').trim(),
+      url: 'https://api.mistral.ai/v1/chat/completions',
+      models: ['mistral-small-latest', 'mistral-large-latest'],
+      prompt: geminiPrompt,
+      maxTokens: 2048,
+    },
+  ].filter((p) => p.key);
+
+  for (const prov of openaiProviders) {
+    for (const model of prov.models) {
       try {
-        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        const res = await fetch(prov.url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${prov.key}` },
           body: JSON.stringify({
             model,
             temperature: 0.2,
-            max_tokens: 2048,
-            messages: [{ role: 'user', content: groqPrompt }],
+            max_tokens: prov.maxTokens,
+            messages: [{ role: 'user', content: prov.prompt }],
           }),
           signal: AbortSignal.timeout(30000),
         });
@@ -413,25 +467,25 @@ async function generateAiReleaseNotes(fromVer, toVer, diff, commitLines) {
           const finishReason = String(choice?.finish_reason || '');
           const out = sanitizeAiNotesOutput(choice?.message?.content || '');
           if (finishReason === 'length' || looksTruncatedNotes(out)) {
-            console.warn(`[AI NOTES WARN] Groq ${model} returned truncated output (finish_reason=${finishReason}) — trying next model.`);
+            console.warn(`[AI NOTES WARN] ${prov.name} ${model} returned truncated output (finish_reason=${finishReason}) — trying next model.`);
             continue;
           }
           if (out) {
-            console.log(`[AI NOTES OK] Generated complete release notes via Groq (${model}, ${out.length} chars)`);
+            console.log(`[AI NOTES OK] Generated complete release notes via ${prov.name} (${model}, ${out.length} chars)`);
             return out;
           }
         } else {
           const errTxt = (await res.text().catch(() => '')).slice(0, 200);
-          console.warn(`[AI NOTES WARN] Groq ${model} HTTP ${res.status}: ${errTxt}`);
+          console.warn(`[AI NOTES WARN] ${prov.name} ${model} HTTP ${res.status}: ${errTxt}`);
         }
       } catch (err) {
-        console.warn(`[AI NOTES WARN] Groq ${model} error: ${err.message}`);
+        console.warn(`[AI NOTES WARN] ${prov.name} ${model} error: ${err.message}`);
       }
     }
   }
 
-  if (!geminiKey && !groqKey) {
-    console.warn('[AI NOTES INFO] Neither GEMINI_API_KEY nor GROQ_API_KEY is set in GitHub Actions secrets — using diff fallback.');
+  if (!geminiKey && openaiProviders.length === 0) {
+    console.warn('[AI NOTES INFO] No AI API key secret (GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY / NVIDIA_API_KEY / MISTRAL_API_KEY) is passed to GitHub Actions — using structured diff fallback.');
   }
   return '';
 }
